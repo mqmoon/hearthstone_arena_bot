@@ -140,10 +140,10 @@ TUTORIAL_TEXT = """【竞技场查询 Bot 使用指引】
 分数线（分数线 / cutoff / cutoffs）
   分数线 [赛季]              → 前10/25/50/100/500分数线（默认最新，赛季 1~10）
   分数线 5                  → 第5赛季分数线
-  分数线趋势 [赛季] [1h|6h]   → 历史分数线走势图（别名：分数线走势）
+  分数线趋势 [1h|6h]         → 当前赛季分数线走势（别名：分数线走势）
                             → 自动抓取最新数据；1小时/6小时两档，每个点标分数
                             → 不写档位时自动选；点太密时只画最近一段
-  分数线趋势 10 6h           → 指定第10赛季、6小时档
+  分数线趋势 6h              → 当前赛季、6小时档
                             → 至少需要 2 个快照
 
 玩家生涯（生涯 / career）
@@ -1142,37 +1142,29 @@ def _format_trend_view(view: list[dict], tier: str, windowed: bool) -> str | Non
     return f"图表: {tier}档 · {len(view)} 个点（约 {span_text}{window_note}）"
 
 
-def _parse_cutoff_season(user_input: str) -> tuple[str, str]:
-    parts = user_input.split()
-    if parts and parts[0].isdigit():
-        num = int(parts[0])
-        if 1 <= num <= int(_latest_new):
-            return str(num), str(num)
-    return _latest_new, "最新赛季"
-
-
 TREND_TIER_ALIASES = {
     "1h": 3600, "1小时": 3600,
     "6h": 6 * 3600, "6小时": 6 * 3600,
 }
 
 
-def _parse_trend_args(user_input: str) -> tuple[str, str, int | None, str | None]:
-    """Parse [赛季] [1h|6h] for 分数线趋势; tier is optional."""
+def _parse_trend_args(user_input: str) -> tuple[int | None, str | None]:
+    """Parse an optional 1h/6h tier; 分数线趋势 only covers the live season."""
     tier = None
-    season_tokens = []
     for token in user_input.split():
         key = token.lower()
         if key in TREND_TIER_ALIASES:
             value = TREND_TIER_ALIASES[key]
             if tier is not None and tier != value:
-                return _latest_new, "最新赛季", None, "档位只能选一个（1h 或 6h）。"
+                return None, "档位只能选一个（1h 或 6h）。"
             tier = value
         else:
-            season_tokens.append(token)
-
-    season_id, season_name = _parse_cutoff_season(" ".join(season_tokens))
-    return season_id, season_name, tier, None
+            return (
+                None,
+                "分数线趋势只统计当前赛季，不需要指定赛季。\n"
+                "用法：分数线趋势 [1h|6h]",
+            )
+    return tier, None
 
 
 def _format_cutoff_trend(
@@ -1312,14 +1304,14 @@ def _generate_cutoff_trend_chart(
 
 
 async def _handle_cutoff_trend(matcher, user_input: str):
-    season_id, season_name, preferred_tier, error = _parse_trend_args(user_input)
+    preferred_tier, error = _parse_trend_args(user_input)
     if error:
         await matcher.finish(error)
         return
 
-    refresh_ok = True
-    if season_id == _latest_new:
-        refresh_ok = await _refresh_latest_cutoff_snapshot()
+    season_id = _latest_new
+    season_name = _latest_new
+    refresh_ok = await _refresh_latest_cutoff_snapshot()
     history = _load_cutoff_history().get("undergroundarena", {}).get(season_id, [])
 
     if not history:

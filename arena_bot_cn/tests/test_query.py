@@ -1615,7 +1615,7 @@ class TestCutoffTrend:
 
     @pytest.mark.asyncio
     async def test_no_snapshots(self):
-        await q._handle_cutoff_trend(self.matcher, "10")
+        await q._handle_cutoff_trend(self.matcher, "")
         reply = self.matcher.finish.call_args[0][0]
         assert "还没有" in reply
         assert "分数线" in reply
@@ -1624,7 +1624,7 @@ class TestCutoffTrend:
     @pytest.mark.asyncio
     async def test_refresh_failure_without_history(self):
         self.refresh.return_value = False
-        await q._handle_cutoff_trend(self.matcher, "10")
+        await q._handle_cutoff_trend(self.matcher, "")
         reply = self.matcher.finish.call_args[0][0]
         assert "抓取失败" in reply
 
@@ -1634,7 +1634,7 @@ class TestCutoffTrend:
         self.refresh.return_value = False
         self.monkeypatch.setattr(q, "CHART_FONT_PATH", None)
 
-        await q._handle_cutoff_trend(self.matcher, "10")
+        await q._handle_cutoff_trend(self.matcher, "")
         reply = self.matcher.finish.call_args[0][0]
         assert "抓取失败" in reply
         assert "前10: 9100" in reply
@@ -1642,7 +1642,7 @@ class TestCutoffTrend:
     @pytest.mark.asyncio
     async def test_single_snapshot(self):
         self._seed(entries=[{"ts": "2026-12-01 12:00:00", "scores": {"10": 9000}}])
-        await q._handle_cutoff_trend(self.matcher, "10")
+        await q._handle_cutoff_trend(self.matcher, "")
         reply = self.matcher.finish.call_args[0][0]
         assert "快照: 1 个" in reply
         assert "至少需要 2 个" in reply
@@ -1657,7 +1657,7 @@ class TestCutoffTrend:
             lambda view, season, tier, windowed=False: Path("/tmp/fake-cutoff.png"),
         )
 
-        await q._handle_cutoff_trend(self.matcher, "10")
+        await q._handle_cutoff_trend(self.matcher, "")
 
         message = self.matcher.finish.call_args[0][0]
         text = message.extract_plain_text()
@@ -1674,7 +1674,7 @@ class TestCutoffTrend:
     async def test_no_font_falls_back_to_text(self):
         self._seed()
         self.monkeypatch.setattr(q, "CHART_FONT_PATH", None)
-        await q._handle_cutoff_trend(self.matcher, "10")
+        await q._handle_cutoff_trend(self.matcher, "")
         reply = self.matcher.finish.call_args[0][0]
         assert "分数线趋势" in reply
         assert "未找到中文字体" in reply
@@ -1689,21 +1689,16 @@ class TestCutoffTrend:
             raise RuntimeError("render failed")
 
         self.monkeypatch.setattr(q, "_generate_cutoff_trend_chart", boom)
-        await q._handle_cutoff_trend(self.matcher, "10")
+        await q._handle_cutoff_trend(self.matcher, "")
         reply = self.matcher.finish.call_args[0][0]
         assert "趋势图生成失败" in reply
 
     @pytest.mark.asyncio
-    async def test_season_parameter(self):
-        self._seed(season="8", entries=[
-            {"ts": "2026-01-01 12:00:00", "scores": {"10": 7000}},
-            {"ts": "2026-01-02 12:00:00", "scores": {"10": 7100}},
-        ])
-        self.monkeypatch.setattr(q, "CHART_FONT_PATH", None)
+    async def test_rejects_season_argument(self):
         await q._handle_cutoff_trend(self.matcher, "8")
         reply = self.matcher.finish.call_args[0][0]
-        assert "第8赛季" in reply
-        assert "前10: 7100" in reply
+        assert "只统计当前赛季" in reply
+        self.refresh.assert_not_awaited()
 
     def _hourly_entries(self, count):
         base = datetime(2026, 12, 1, 0, 0, 0)
@@ -1847,7 +1842,7 @@ class TestTutorialText:
             "归档战绩", "保存战绩", "历史战绩", "往期战绩", "赛季战绩",
             "删除归档", "删除历史", "纯均胜", "旧版均胜", "历史归档",
             "分数线趋势", "分数线走势", "自动抓取最新数据",
-            "1小时/6小时两档", "只画最近一段", "1h|6h", "自动选",
+            "1小时/6小时两档", "只画最近一段", "1h|6h", "自动选", "当前赛季",
         ):
             assert token in text
 

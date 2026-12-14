@@ -4,7 +4,7 @@ import statistics
 import tempfile
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -14,7 +14,7 @@ import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 from matplotlib import font_manager
 
-from nonebot import on_command
+from nonebot import get_driver, on_command
 from nonebot.adapters.onebot.v11 import Message, MessageEvent, MessageSegment
 from nonebot.params import CommandArg
 from nonebot.log import logger
@@ -23,6 +23,18 @@ from nonebot.exception import FinishedException
 from arena_bot_cn.chart_fonts import CHART_FONT_PATH
 from arena_bot_cn.plugins.bind_account import _fuzzy_find_bindings, _find_binding_by_game_id, _get_bindings_for_qq
 from arena_bot_cn.storage import atomic_write_json
+
+try:
+    from zoneinfo import ZoneInfo
+    CUTOFF_TZ = ZoneInfo("Asia/Shanghai")
+except Exception:  # pragma: no cover - fallback when tzdata is unavailable
+    CUTOFF_TZ = timezone(timedelta(hours=8))
+
+try:
+    from nonebot_plugin_apscheduler import scheduler as _apscheduler
+except Exception as e:  # optional: tests import without an initialized driver
+    _apscheduler = None
+    logger.warning(f"nonebot-plugin-apscheduler 不可用，分数线定时抓取已禁用: {e}")
 
 DATA_DIR = Path(__file__).parent.parent.parent / "data" / "arena_bot_cn"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -33,7 +45,7 @@ MAX_PLAYER_PAGES = 20  # pages to search when looking up a player
 PAGE_SIZE = 25  # players per page in the Blizzard API
 
 CUTOFF_HISTORY_FILENAME = "cutoff_history.json"
-CUTOFF_TIME_FMT = "%Y-%m-%d %H:%M:%S"
+CUTOFF_TIME_FMT = "%Y-%m-%d %H:%M:%S"  # wall time in CUTOFF_TZ
 CUTOFF_SNAPSHOT_INTERVAL = 3600  # seconds between two recorded snapshots
 # 18 plotted points at the 6-hour tier span ~4.5 days, i.e. ~110 hourly
 # snapshots. 120 keeps that view plus a little slack, and the oldest entry
@@ -141,7 +153,7 @@ TUTORIAL_TEXT = """【竞技场查询 Bot 使用指引】
   分数线 [赛季]              → 前10/25/50/100/500分数线（默认最新，赛季 1~10）
   分数线 5                  → 第5赛季分数线
   分数线趋势 [1h|6h]         → 当前赛季分数线走势（别名：分数线走势）
-                            → 自动抓取最新数据；1小时/6小时两档，每个点标分数
+                            → 每小时自动抓取最新数据；1小时/6小时两档，每个点标分数
                             → 不写档位时自动选；点太密时只画最近一段
   分数线趋势 6h              → 当前赛季、6小时档
                             → 至少需要 2 个快照
@@ -931,11 +943,19 @@ def _extract_cutoff_scores(players: list[dict]) -> dict[str, float]:
     return scores
 
 
+def _parse_cutoff_ts(ts) -> datetime | None:
+    try:
+        return datetime.strptime(str(ts), CUTOFF_TIME_FMT).replace(tzinfo=CUTOFF_TZ)
+    except (TypeError, ValueError):
+        return None
+
+
 def _record_cutoff_snapshot(
     mode: str,
     season_id: str,
     scores: dict[str, float],
     now: float | None = None,
+    force: bool = False,
 ) -> bool:
     """Record one snapshot for a live season, at most once per interval."""
     if not scores:
@@ -947,20 +967,23 @@ def _record_cutoff_snapshot(
     now = time.time() if now is None else now
     data = _load_cutoff_history()
     entries = data.setdefault(mode, {}).setdefault(season_id, [])
+    entry = {
+        "ts": datetime.fromtimestamp(now, CUTOFF_TZ).strftime(CUTOFF_TIME_FMT),
+        "scores": {str(k): v for k, v in scores.items()},
+    }
+
+    last_dt = _parse_cutoff_ts(entries[-1].get("ts", "")) if entries else None
     if entries:
-        try:
-            last_ts = datetime.strptime(
-                str(entries[-1].get("ts", "")), CUTOFF_TIME_FMT
-            ).timestamp()
-        except (TypeError, ValueError):
-            last_ts = 0.0
-        if now - last_ts < CUTOFF_SNAPSHOT_INTERVAL:
+        if last_dt is not None and force and int(now // 3600) == int(last_dt.timestamp() // 3600):
+            # The hourly job replaces a query-triggered snapshot from the
+            # same hour, so the scheduled value is the fresh one.
+            entries[-1] = entry
+            _save_cutoff_history(data)
+            return True
+        if last_dt is not None and not force and now - last_dt.timestamp() < CUTOFF_SNAPSHOT_INTERVAL:
             return False
 
-    entries.append({
-        "ts": datetime.fromtimestamp(now).strftime(CUTOFF_TIME_FMT),
-        "scores": {str(k): v for k, v in scores.items()},
-    })
+    entries.append(entry)
     if len(entries) > MAX_CUTOFF_SNAPSHOTS:
         # Keep the oldest snapshot as the season anchor, plus the recent
         # window the trend chart can actually use.
@@ -973,16 +996,13 @@ def _latest_snapshot_age(mode: str, season_id: str) -> float | None:
     entries = _load_cutoff_history().get(mode, {}).get(season_id, [])
     if not entries:
         return None
-    try:
-        last_ts = datetime.strptime(
-            str(entries[-1].get("ts", "")), CUTOFF_TIME_FMT
-        ).timestamp()
-    except (TypeError, ValueError):
+    last_dt = _parse_cutoff_ts(entries[-1].get("ts", ""))
+    if last_dt is None:
         return None
-    return max(0.0, time.time() - last_ts)
+    return max(0.0, time.time() - last_dt.timestamp())
 
 
-async def _refresh_latest_cutoff_snapshot() -> bool:
+async def _refresh_latest_cutoff_snapshot(force: bool = False) -> bool:
     """Record a fresh cutoff snapshot if the latest one is stale.
 
     分数线趋势 calls this so that after a restart (even one that lost some
@@ -990,9 +1010,10 @@ async def _refresh_latest_cutoff_snapshot() -> bool:
     """
     mode = "undergroundarena"
     season_id = _latest_new
-    age = _latest_snapshot_age(mode, season_id)
-    if age is not None and age < CUTOFF_SNAPSHOT_INTERVAL:
-        return True
+    if not force:
+        age = _latest_snapshot_age(mode, season_id)
+        if age is not None and age < CUTOFF_SNAPSHOT_INTERVAL:
+            return True
 
     try:
         players = await _fetch_all_pages(
@@ -1000,7 +1021,9 @@ async def _refresh_latest_cutoff_snapshot() -> bool:
             season_id,
             CUTOFF_PAGES,
             use_cache=True,
-            ttl=_resolve_cache_ttl(mode, season_id),
+            # The hourly job bypasses the cache so it records the newly
+            # published leaderboard, and still writes the pages back.
+            ttl=0 if force else _resolve_cache_ttl(mode, season_id),
         )
     except Exception as e:
         logger.warning(f"分数线趋势刷新失败: {e}")
@@ -1009,7 +1032,9 @@ async def _refresh_latest_cutoff_snapshot() -> bool:
     if not players:
         return False
     try:
-        _record_cutoff_snapshot(mode, season_id, _extract_cutoff_scores(players))
+        _record_cutoff_snapshot(
+            mode, season_id, _extract_cutoff_scores(players), force=force
+        )
     except Exception as e:
         logger.warning(f"分数线趋势快照记录失败: {e}")
         return False
@@ -1418,3 +1443,38 @@ async def handle_cutoff_trend(event: MessageEvent, args: Message = CommandArg())
     except Exception as e:
         logger.error(f"分数线趋势查询报错: {e}")
         await cutoff_trend_cmd.finish("❌ 查询分数线趋势发生未知错误，请联系管理员。")
+
+
+# ============================================================
+# Scheduled cutoff snapshots
+# ============================================================
+
+async def _hourly_cutoff_snapshot():
+    """Hourly job: force a fresh read shortly after the data update."""
+    await _refresh_latest_cutoff_snapshot(force=True)
+
+
+async def _catch_up_cutoff_snapshot():
+    await asyncio.sleep(15)
+    await _refresh_latest_cutoff_snapshot()
+
+
+_startup_catch_up_task: asyncio.Task | None = None
+
+if _apscheduler is not None:
+    _apscheduler.add_job(
+        _hourly_cutoff_snapshot,
+        "cron",
+        minute=10,
+        id="arena_cutoff_hourly",
+        timezone=CUTOFF_TZ,
+        coalesce=True,
+        max_instances=1,
+        misfire_grace_time=1800,
+        replace_existing=True,
+    )
+
+    @get_driver().on_startup
+    async def _start_cutoff_catch_up():
+        global _startup_catch_up_task
+        _startup_catch_up_task = asyncio.create_task(_catch_up_cutoff_snapshot())

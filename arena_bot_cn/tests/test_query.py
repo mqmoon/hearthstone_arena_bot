@@ -1465,6 +1465,31 @@ class TestCutoffSnapshots:
         q._cutoff_history_cache = None
         assert q._load_cutoff_history() == {}
 
+    def test_records_shanghai_wall_time(self):
+        assert q._record_cutoff_snapshot(
+            "undergroundarena", "10", {"10": 9000}, now=0
+        )
+        ts = q._load_cutoff_history()["undergroundarena"]["10"][0]["ts"]
+        assert ts == "1970-01-01 08:00:00"
+
+    def test_force_replaces_snapshot_in_same_hour(self):
+        now = 1_700_000_000
+        assert q._record_cutoff_snapshot("undergroundarena", "10", {"10": 9000}, now=now)
+        assert q._record_cutoff_snapshot(
+            "undergroundarena", "10", {"10": 9010}, now=now + 60, force=True
+        )
+        entries = q._load_cutoff_history()["undergroundarena"]["10"]
+        assert len(entries) == 1
+        assert entries[0]["scores"]["10"] == 9010
+
+    def test_force_appends_across_hours(self):
+        now = 1_700_000_000
+        assert q._record_cutoff_snapshot("undergroundarena", "10", {"10": 9000}, now=now)
+        assert q._record_cutoff_snapshot(
+            "undergroundarena", "10", {"10": 9010}, now=now + 3600, force=True
+        )
+        assert len(q._load_cutoff_history()["undergroundarena"]["10"]) == 2
+
 
 class TestHandleCutoff:
     @pytest.fixture(autouse=True)
@@ -1542,7 +1567,7 @@ class TestRefreshCutoffSnapshot:
 
     @pytest.mark.asyncio
     async def test_skips_fetch_when_latest_snapshot_is_fresh(self):
-        self._seed(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        self._seed(datetime.now(q.CUTOFF_TZ).strftime("%Y-%m-%d %H:%M:%S"))
         fetch = AsyncMock(return_value=self._players())
         self.monkeypatch.setattr(q, "_fetch_all_pages", fetch)
 
@@ -1567,6 +1592,26 @@ class TestRefreshCutoffSnapshot:
 
         assert await q._refresh_latest_cutoff_snapshot() is True
         assert len(q._load_cutoff_history()["undergroundarena"]["10"]) == 2
+
+    @pytest.mark.asyncio
+    async def test_force_refresh_bypasses_fresh_skip(self):
+        self._seed(datetime.now(q.CUTOFF_TZ).strftime("%Y-%m-%d %H:%M:%S"))
+        fetch = AsyncMock(return_value=self._players())
+        self.monkeypatch.setattr(q, "_fetch_all_pages", fetch)
+
+        assert await q._refresh_latest_cutoff_snapshot(force=True) is True
+        fetch.assert_awaited()
+        entries = q._load_cutoff_history()["undergroundarena"]["10"]
+        assert len(entries) == 1  # 同一小时被新数据覆盖
+        assert entries[0]["scores"]["10"] == 9991
+
+    @pytest.mark.asyncio
+    async def test_hourly_job_forces_refresh(self):
+        refresh = AsyncMock(return_value=True)
+        self.monkeypatch.setattr(q, "_refresh_latest_cutoff_snapshot", refresh)
+
+        await q._hourly_cutoff_snapshot()
+        refresh.assert_awaited_once_with(force=True)
 
     @pytest.mark.asyncio
     async def test_fetch_failure_returns_false(self):
@@ -1842,7 +1887,8 @@ class TestTutorialText:
             "归档战绩", "保存战绩", "历史战绩", "往期战绩", "赛季战绩",
             "删除归档", "删除历史", "纯均胜", "旧版均胜", "历史归档",
             "分数线趋势", "分数线走势", "自动抓取最新数据",
-            "1小时/6小时两档", "只画最近一段", "1h|6h", "自动选", "当前赛季",
+            "每小时自动抓取", "1小时/6小时两档", "只画最近一段",
+            "1h|6h", "自动选", "当前赛季",
         ):
             assert token in text
 

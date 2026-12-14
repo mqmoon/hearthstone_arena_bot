@@ -3,6 +3,7 @@ import io
 import json
 import tempfile
 import threading
+from datetime import datetime
 from pathlib import Path
 
 import matplotlib
@@ -29,6 +30,10 @@ MAX_MODIFY_ROUNDS = 30
 MAX_WINS = 12
 MIN_WINS = 0
 EMA_DECAY = 0.9
+
+TIME_STORE_FMT = "%Y-%m-%d %H:%M:%S"
+ARCHIVE_LABEL_MAX = 30
+PAST_LIST_LIMIT = 10
 
 CLASS_NAMES = [
     "恶魔猎手", "德鲁伊", "猎人", "法师",
@@ -85,6 +90,9 @@ delete_records_cmd = on_command("删除战绩", aliases={"deleterecord", "delete
 modify_records_cmd = on_command("修改战绩", aliases={"战绩修改", "editrecord", "editrecords", "modifyrecord"}, priority=10, block=True)
 insert_records_cmd = on_command("插入战绩", aliases={"战绩插入", "insertrecord", "insertrecords"}, priority=10, block=True)
 clear_records_cmd = on_command("清空战绩", aliases={"clearrecords"}, priority=10, block=True)
+archive_records_cmd = on_command("归档战绩", aliases={"保存战绩", "archive"}, priority=10, block=True)
+past_records_cmd = on_command("历史战绩", aliases={"往期战绩", "赛季战绩", "pastrecords"}, priority=10, block=True)
+delete_archive_cmd = on_command("删除归档", aliases={"删除历史", "deletearchive"}, priority=10, block=True)
 class_dist_cmd = on_command("战绩分布", aliases={"classdist"}, priority=10, block=True)
 score_query_cmd = on_command("分数查询", aliases={"score", "盒分数"}, priority=10, block=True)
 pk_cmd = on_command("与菜逼PK", priority=10, block=True)
@@ -145,6 +153,31 @@ def _recalc_scores(rounds: list[dict]) -> None:
             r["avg_wins"] = round(running_sum / (i + 1), 2)
         else:
             r["avg_wins"] = round(rounds[i - 1]["avg_wins"] * 29 / 30 + r["wins"] / 30, 2)
+
+
+def _pure_avg(rounds: list[dict]) -> float | None:
+    """纯均胜：总胜场 / 总轮数（每一轮为一趟竞技场）。"""
+    if not rounds:
+        return None
+    return round(sum(r["wins"] for r in rounds) / len(rounds), 2)
+
+
+def _avg_stats_text(rounds: list[dict]) -> str:
+    """并列展示两种均胜：纯均胜与旧版竞技场排名算法（EMA）均胜。"""
+    pure = _pure_avg(rounds)
+    legacy = rounds[-1].get("avg_wins", "-") if rounds else "-"
+    return f"纯均胜: {pure if pure is not None else '-'}  旧版均胜: {legacy}"
+
+
+def _best_score(rounds: list[dict]) -> float:
+    return max((r.get("score", 0) for r in rounds), default=0)
+
+
+def _format_archived_at(iso: str) -> str:
+    try:
+        return datetime.strptime(iso, TIME_STORE_FMT).strftime("%m-%d %H:%M")
+    except (TypeError, ValueError):
+        return iso
 
 
 # ============================================================
@@ -279,6 +312,45 @@ def _resolve_game_id(user_input: str, qq: str) -> tuple[str | None, str | None, 
         return (None, None, f"游戏账号【{user_input}】不在你的绑定列表中。")
 
     return (game_id_lower, binding["name"], None)
+
+
+def _parse_archive_args(user_input: str, qq: str) -> tuple[str | None, str | None, str | None, str | None]:
+    """Parse archive args. Returns (game_id, display_name, label, error).
+
+    Formats:
+      归档战绩 赛季名          -> first bound account
+      归档战绩 游戏ID 赛季名   -> the named account
+    """
+    text = user_input.strip()
+    if not text:
+        return (None, None, None,
+                "请指定赛季名。\n示例：归档战绩 第10赛季\n或：归档战绩 小明 第10赛季")
+
+    parts = text.split(maxsplit=1)
+    first = parts[0]
+    binding = _find_binding_by_game_id(first.lower())
+    if binding is not None:
+        if binding["qq"] != qq:
+            return (None, None, None, f"游戏账号【{first}】不在你的绑定列表中。")
+        if len(parts) == 1 or not parts[1].strip():
+            return (None, None, None,
+                    "请指定赛季名。\n示例：归档战绩 小明 第10赛季")
+        game_id_lower, display_name = first.lower(), binding["name"]
+        label = parts[1].strip()
+    else:
+        bindings = _get_bindings_for_qq(qq)
+        if not bindings:
+            return (None, None, None,
+                    "你还没有绑定任何游戏账号，请先使用「账号绑定 游戏ID」进行绑定。")
+        game_id_lower = bindings[0]["game_id"]
+        display_name = bindings[0]["name"]
+        label = text
+
+    label = " ".join(label.split())
+    if len(label) > ARCHIVE_LABEL_MAX:
+        return (None, None, None, f"赛季名过长（最多 {ARCHIVE_LABEL_MAX} 个字符）。")
+
+    return game_id_lower, display_name, label, None
 
 
 def _resolve_game_id_lookup(user_input: str, qq: str, raw_message: Message | None = None) -> tuple[str | None, str | None, str | None]:
@@ -563,12 +635,11 @@ async def _handle_upload(matcher, qq: str, user_input: str):
     total_rounds = len(entry["rounds"])
     latest = entry["rounds"][-1]
     latest_score = latest["score"]
-    latest_avg = latest.get("avg_wins", "-")
     uploaded_count = len(rounds)
     await matcher.finish(
         f"上传成功！已记录{uploaded_count}轮战绩。\n"
         f"当前总轮次: {total_rounds}\n"
-        f"当前分数: {latest_score}  均胜: {latest_avg}"
+        f"当前分数: {latest_score}  {_avg_stats_text(entry['rounds'])}"
     )
 
 
@@ -582,7 +653,13 @@ async def _handle_record_list(matcher, qq: str, user_input: str, raw_message: Me
     entry = data.get("by_game_id", {}).get(game_id_lower)
 
     if entry is None or not entry.get("rounds"):
-        await matcher.finish(f"游戏账号【{display_name}】还没有战绩记录。")
+        if entry and entry.get("history"):
+            await matcher.finish(
+                f"游戏账号【{display_name}】当前没有战绩记录，"
+                f"有 {len(entry['history'])} 个历史归档，可用「历史战绩」查看。"
+            )
+        else:
+            await matcher.finish(f"游戏账号【{display_name}】还没有战绩记录。")
         return
 
     rounds = entry["rounds"]
@@ -593,7 +670,9 @@ async def _handle_record_list(matcher, qq: str, user_input: str, raw_message: Me
         lo = r.get("losses", "-")
         lines.append(f"第{i}轮. {c} {w}胜{lo}负")
     latest = rounds[-1]
-    lines.append(f"当前分数: {latest['score']}  均胜: {latest.get('avg_wins', '-')}")
+    lines.append(f"当前分数: {latest['score']}  {_avg_stats_text(rounds)}")
+    if entry.get("history"):
+        lines.append(f"另有 {len(entry['history'])} 个历史归档，可用「历史战绩」查看。")
 
     await matcher.finish("\n".join(lines))
 
@@ -670,7 +749,7 @@ async def _handle_modify(matcher, qq: str, user_input: str):
     for e in edits:
         lines.append(f"第{e['index']}轮. {e['class']} {e['wins']}胜{e['losses']}负")
     lines.append(f"当前轮次: {len(rounds)}")
-    lines.append(f"当前分数: {latest['score']}  均胜: {latest.get('avg_wins', '-')}")
+    lines.append(f"当前分数: {latest['score']}  {_avg_stats_text(rounds)}")
 
     await matcher.finish("\n".join(lines))
 
@@ -706,7 +785,7 @@ async def _handle_insert(matcher, qq: str, user_input: str):
         f"已插入游戏账号【{display_name}】的第{round_index}轮战绩。\n"
         f"第{round_index}轮. {new_round['class']} {new_round['wins']}胜{new_round['losses']}负\n"
         f"当前轮次: {len(rounds)}\n"
-        f"当前分数: {latest['score']}  均胜: {latest.get('avg_wins', '-')}"
+        f"当前分数: {latest['score']}  {_avg_stats_text(rounds)}"
     )
 
 
@@ -720,14 +799,215 @@ async def _handle_clear(matcher, qq: str, user_input: str):
     entry = data.get("by_game_id", {}).get(game_id_lower)
 
     if entry is None or not entry.get("rounds"):
-        await matcher.finish(f"游戏账号【{display_name}】还没有战绩记录，无需清空。")
+        if entry and entry.get("history"):
+            await matcher.finish(
+                f"游戏账号【{display_name}】当前没有战绩；"
+                f"{len(entry['history'])} 个历史归档不受影响，可用「历史战绩」查看。"
+            )
+        else:
+            await matcher.finish(f"游戏账号【{display_name}】还没有战绩记录，无需清空。")
         return
 
     count = len(entry["rounds"])
-    del data["by_game_id"][game_id_lower]
+    entry["rounds"] = []
+    kept_history = bool(entry.get("history"))
+    if not kept_history:
+        del data["by_game_id"][game_id_lower]
     _save_records(data)
 
-    await matcher.finish(f"已清空游戏账号【{display_name}】的全部 {count} 轮战绩记录。")
+    message = f"已清空游戏账号【{display_name}】的全部 {count} 轮战绩记录。"
+    if kept_history:
+        message += "\n历史归档已保留，可用「历史战绩」查看。"
+    await matcher.finish(message)
+
+
+async def _handle_archive(matcher, qq: str, user_input: str):
+    game_id_lower, display_name, label, error = _parse_archive_args(user_input, qq)
+    if error:
+        await matcher.finish(error)
+        return
+
+    data = _load_records()
+    entry = data.get("by_game_id", {}).get(game_id_lower)
+    rounds = entry.get("rounds") if entry else None
+
+    if not rounds:
+        await matcher.finish(
+            f"游戏账号【{display_name}】当前没有可归档的战绩，请先上传战绩。"
+        )
+        return
+
+    # Snapshot the rounds: later uploads mutate entry["rounds"] in place.
+    snapshot = [dict(r) for r in rounds]
+    now = datetime.now()
+    history = entry.setdefault("history", [])
+    key = label.casefold()
+    updated = False
+    for existing in history:
+        if (existing.get("label") or "").strip().casefold() == key:
+            existing["label"] = label
+            existing["archived_at"] = now.strftime(TIME_STORE_FMT)
+            existing["rounds"] = snapshot
+            updated = True
+            break
+    if not updated:
+        history.append({
+            "label": label,
+            "archived_at": now.strftime(TIME_STORE_FMT),
+            "rounds": snapshot,
+        })
+    _save_records(data)
+
+    action = "覆盖" if updated else "归档"
+    await matcher.finish(
+        f"✅ 已{action}赛季「{label}」：共 {len(rounds)} 轮。\n"
+        f"{_avg_stats_text(rounds)}\n"
+        f"当前战绩未改动，可用「历史战绩」查看归档。"
+    )
+
+
+def _parse_past_args(user_input: str) -> tuple[str, int | None]:
+    """Parse 历史战绩 args into (account_input, 1-based archive index).
+
+    A trailing all-digit token is the archive index; a single all-digit token
+    means the index for the default (first bound) account."""
+    parts = user_input.split()
+    if not parts:
+        return "", None
+    if len(parts) >= 2 and parts[-1].isdigit():
+        return " ".join(parts[:-1]).strip(), int(parts[-1])
+    if len(parts) == 1 and parts[0].isdigit():
+        return "", int(parts[0])
+    return user_input.strip(), None
+
+
+def _archive_title(archive: dict) -> str:
+    """归档展示名：手写归档名 + 归档时间；未命名时只显示归档时间。"""
+    when = _format_archived_at(archive.get("archived_at", ""))
+    label = archive.get("label")
+    return f"{label}（{when} 归档）" if label else f"{when} 归档"
+
+
+async def _handle_past_records(matcher, qq: str, user_input: str, raw_message: Message | None = None):
+    account_input, index = _parse_past_args(user_input)
+    game_id_lower, display_name, error = _resolve_game_id_lookup(account_input, qq, raw_message)
+    if error:
+        await matcher.finish(error)
+        return
+
+    entry = _load_records().get("by_game_id", {}).get(game_id_lower)
+    history = entry.get("history", []) if entry else []
+
+    if not history:
+        await matcher.finish(f"游戏账号【{display_name}】还没有历史战绩。")
+        return
+
+    total = len(history)
+    if index is None:
+        shown = list(reversed(history))[:PAST_LIST_LIMIT]
+        suffix = f"，仅显示最近{len(shown)}个" if total > PAST_LIST_LIMIT else ""
+        lines = [f"游戏账号【{display_name}】的历史战绩（共{total}个归档{suffix}）"]
+        for i, archive in enumerate(shown, start=1):
+            rounds = archive.get("rounds", [])
+            lines.append(
+                f"{i}. {_archive_title(archive)}  {len(rounds)}轮  最高分: {_best_score(rounds)}"
+            )
+            lines.append(f"   {_avg_stats_text(rounds)}")
+        lines.append(f"查看明细：历史战绩 {display_name} 序号（1 为最近一次归档）")
+        await matcher.finish("\n".join(lines))
+        return
+
+    if index < 1 or index > total:
+        await matcher.finish(f"归档序号 {index} 超出范围（共{total}个归档，1 为最近一次归档）。")
+        return
+
+    archive = history[total - index]
+    rounds = archive.get("rounds", [])
+    lines = [
+        f"游戏账号【{display_name}】—{_archive_title(archive)}  共{len(rounds)}轮"
+    ]
+    for i, r in enumerate(rounds, start=1):
+        lines.append(f"第{i}轮. {r.get('class', '-')} {r['wins']}胜{r.get('losses', '-')}负")
+    lines.append(f"{_avg_stats_text(rounds)}  最高分: {_best_score(rounds)}")
+
+    await matcher.finish("\n".join(lines))
+
+
+def _parse_archive_delete_args(user_input: str, qq: str) -> tuple[str | None, str | None, list[int] | None, str | None]:
+    """Parse 删除归档 args. Indices are newest-first (1 = latest archive)."""
+    parts = user_input.split()
+    if not parts:
+        return (None, None, None,
+                "请指定要删除的归档序号。\n示例：删除归档 小明 1 3")
+
+    first = parts[0]
+    if first.isdigit():
+        game_id_lower, display_name, error = _resolve_game_id("", qq)
+        if error:
+            return (None, None, None, error)
+        index_tokens = parts
+    else:
+        binding = _find_binding_by_game_id(first.lower())
+        if binding is None:
+            return (None, None, None, f"游戏账号【{first}】未找到绑定记录。")
+        if binding["qq"] != qq:
+            return (None, None, None, f"游戏账号【{first}】不在你的绑定列表中。")
+        game_id_lower, display_name = first.lower(), binding["name"]
+        index_tokens = parts[1:]
+
+    if not index_tokens:
+        return (None, None, None,
+                "请指定要删除的归档序号。\n示例：删除归档 小明 1 3")
+    if len(index_tokens) > MAX_DELETE_INDICES:
+        return (None, None, None, f"单次最多删除 {MAX_DELETE_INDICES} 个归档。")
+
+    indices = []
+    for s in index_tokens:
+        if not s.isdigit():
+            return (None, None, None, f"归档序号「{s}」不是有效数字。")
+        idx = int(s)
+        if idx < 1:
+            return (None, None, None, f"归档序号「{idx}」无效，序号从 1 开始。")
+        indices.append(idx)
+
+    return (game_id_lower, display_name, indices, None)
+
+
+async def _handle_delete_archive(matcher, qq: str, user_input: str):
+    game_id_lower, display_name, indices, error = _parse_archive_delete_args(user_input, qq)
+    if error:
+        await matcher.finish(error)
+        return
+
+    data = _load_records()
+    entry = data.get("by_game_id", {}).get(game_id_lower)
+    history = entry.get("history", []) if entry else []
+    total = len(history)
+
+    if total == 0:
+        await matcher.finish(f"游戏账号【{display_name}】还没有历史归档，无需删除。")
+        return
+
+    invalid = sorted({i for i in indices if i > total})
+    if invalid:
+        await matcher.finish(
+            f"归档序号 {invalid} 超出范围（共{total}个归档，1 为最近一次归档），本次未删除。"
+        )
+        return
+
+    unique = sorted(set(indices))
+    removed = [(i, history[total - i]) for i in unique]
+    remove_positions = {total - i for i in unique}
+    history[:] = [a for pos, a in enumerate(history) if pos not in remove_positions]
+    if not history and not entry.get("rounds"):
+        del data["by_game_id"][game_id_lower]
+    _save_records(data)
+
+    lines = [f"🗑️ 已删除 {len(unique)} 个归档："]
+    for i, archive in removed:
+        lines.append(f"- {_archive_title(archive)}  {len(archive.get('rounds', []))}轮")
+    lines.append(f"当前剩余 {len(history)} 个归档")
+    await matcher.finish("\n".join(lines))
 
 
 def _find_cjk_font() -> str | None:
@@ -794,7 +1074,7 @@ def _generate_distribution_chart(rounds: list[dict], game_name: str, score: floa
                 fontproperties=font_prop)
 
     ax.set_title(
-        f"{game_name}  战绩分布\n分数: {score}  均胜: {avg_wins}",
+        f"{game_name}  战绩分布\n分数: {score}  纯均胜: {_pure_avg(rounds)}  旧版均胜: {avg_wins}",
         fontproperties=title_font,
         pad=18,
     )
@@ -838,7 +1118,7 @@ def _generate_win_distribution_chart(rounds: list[dict], game_name: str, score: 
                     str(val), ha="center", va="bottom", fontproperties=font_prop)
 
     ax.set_title(
-        f"{game_name}  胜场分布\n分数: {score}  均胜: {avg_wins}",
+        f"{game_name}  胜场分布\n分数: {score}  纯均胜: {_pure_avg(rounds)}  旧版均胜: {avg_wins}",
         fontproperties=title_font,
         pad=18,
     )
@@ -873,7 +1153,7 @@ def _generate_score_curve_chart(rounds: list[dict], game_name: str, score: float
     ax.set_xticklabels([str(t) for t in ticks], fontproperties=font_prop)
 
     ax.set_title(
-        f"{game_name}  分数曲线\n分数: {score}  均胜: {avg_wins}",
+        f"{game_name}  分数曲线\n分数: {score}  纯均胜: {_pure_avg(rounds)}  旧版均胜: {avg_wins}",
         fontproperties=title_font,
         pad=18,
     )
@@ -991,7 +1271,7 @@ async def _handle_score_query(matcher, qq: str, user_input: str, raw_message: Me
     await matcher.finish(
         f"游戏账号【{display_name}】\n"
         f"当前轮次: {total_rounds}\n"
-        f"当前分数: {latest['score']}  均胜: {latest.get('avg_wins', '-')}"
+        f"当前分数: {latest['score']}  {_avg_stats_text(entry['rounds'])}"
     )
 
 
@@ -1019,17 +1299,15 @@ async def _handle_pk(matcher, qq: str, user_input: str, raw_message: Message | N
     b_rounds = len(bench_entry["rounds"])
     b_latest = bench_entry["rounds"][-1]
     b_score = b_latest["score"]
-    b_avg = b_latest.get("avg_wins", "-")
 
     p_rounds = len(player_entry["rounds"])
     p_latest = player_entry["rounds"][-1]
     p_score = p_latest["score"]
-    p_avg = p_latest.get("avg_wins", "-")
 
     lines = [
         "【与菜逼PK】",
-        f"菜逼【{PK_BENCHMARK}】: {b_rounds}轮  分数: {b_score}  均胜: {b_avg}",
-        f"【{display_name}】: {p_rounds}轮  分数: {p_score}  均胜: {p_avg}",
+        f"菜逼【{PK_BENCHMARK}】: {b_rounds}轮  分数: {b_score}  {_avg_stats_text(bench_entry['rounds'])}",
+        f"【{display_name}】: {p_rounds}轮  分数: {p_score}  {_avg_stats_text(player_entry['rounds'])}",
     ]
 
     if p_score > b_score:
@@ -1098,8 +1376,8 @@ async def _handle_any_pk(matcher, qq: str, user_input: str):
 
     lines = [
         f"【与{b_name}PK】",
-        f"【{b_name}】: {len(b_rounds)}轮  分数: {b_score}  均胜: {b_latest.get('avg_wins', '-')}",
-        f"【{a_name}】: {len(a_rounds)}轮  分数: {a_score}  均胜: {a_latest.get('avg_wins', '-')}",
+        f"【{b_name}】: {len(b_rounds)}轮  分数: {b_score}  {_avg_stats_text(b_rounds)}",
+        f"【{a_name}】: {len(a_rounds)}轮  分数: {a_score}  {_avg_stats_text(a_rounds)}",
     ]
 
     if a_score > b_score:
@@ -1192,6 +1470,45 @@ async def handle_clear_records(event: MessageEvent, args: Message = CommandArg()
     except Exception as e:
         logger.error(f"清空战绩操作报错: {e}")
         await clear_records_cmd.finish("清空战绩发生未知错误，请联系管理员。")
+
+
+@archive_records_cmd.handle()
+async def handle_archive_records(event: MessageEvent, args: Message = CommandArg()):
+    user_input = args.extract_plain_text().strip()
+    qq = event.get_user_id()
+    try:
+        await _handle_archive(archive_records_cmd, qq, user_input)
+    except FinishedException:
+        raise
+    except Exception as e:
+        logger.error(f"归档战绩操作报错: {e}")
+        await archive_records_cmd.finish("归档战绩发生未知错误，请联系管理员。")
+
+
+@past_records_cmd.handle()
+async def handle_past_records(event: MessageEvent, args: Message = CommandArg()):
+    user_input = args.extract_plain_text().strip()
+    qq = event.get_user_id()
+    try:
+        await _handle_past_records(past_records_cmd, qq, user_input, args)
+    except FinishedException:
+        raise
+    except Exception as e:
+        logger.error(f"往期战绩操作报错: {e}")
+        await past_records_cmd.finish("查询往期战绩发生未知错误，请联系管理员。")
+
+
+@delete_archive_cmd.handle()
+async def handle_delete_archive(event: MessageEvent, args: Message = CommandArg()):
+    user_input = args.extract_plain_text().strip()
+    qq = event.get_user_id()
+    try:
+        await _handle_delete_archive(delete_archive_cmd, qq, user_input)
+    except FinishedException:
+        raise
+    except Exception as e:
+        logger.error(f"删除归档操作报错: {e}")
+        await delete_archive_cmd.finish("删除归档发生未知错误，请联系管理员。")
 
 
 @class_dist_cmd.handle()

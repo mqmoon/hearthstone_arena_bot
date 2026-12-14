@@ -161,6 +161,36 @@ class TestRecalcScores:
         assert 9900 < rounds[-1]["score"] < 10010
 
 
+class TestPureAvg:
+    def test_empty(self):
+        assert br._pure_avg([]) is None
+
+    def test_simple_mean(self):
+        rounds = [{"wins": 5}, {"wins": 3}, {"wins": 7}]
+        assert br._pure_avg(rounds) == 5.0
+
+    def test_zero_wins(self):
+        assert br._pure_avg([{"wins": 0}, {"wins": 0}]) == 0.0
+
+    def test_rounds_not_weighted_by_losses(self):
+        rounds = [{"wins": 12, "losses": 0}, {"wins": 0, "losses": 3}]
+        assert br._pure_avg(rounds) == 6.0
+
+    def test_differs_from_legacy_ema_avg(self):
+        rounds = [{"wins": 10, "score": 0} for _ in range(30)]
+        rounds.append({"wins": 0, "score": 0})
+        br._recalc_scores(rounds)
+        # 纯均胜 = 300/31 ≈ 9.68, 旧版 EMA 均胜 ≈ 9.67
+        assert br._pure_avg(rounds) == 9.68
+        assert rounds[-1]["avg_wins"] == 9.67
+
+    def test_avg_stats_text_shows_both(self):
+        rounds = [{"wins": 5, "score": 500.0, "avg_wins": 5.0}]
+        text = br._avg_stats_text(rounds)
+        assert "纯均胜: 5.0" in text
+        assert "旧版均胜: 5.0" in text
+
+
 # ============================================================
 # Arg parsing tests
 # ============================================================
@@ -747,6 +777,8 @@ class TestHandleUpload:
         assert "500" in reply  # 5*100
         assert "均胜" in reply
         assert "5.0" in reply
+        assert "纯均胜: 5.0" in reply
+        assert "旧版均胜: 5.0" in reply
 
         data = br._load_records()
         rounds = data["by_game_id"]["xiaoming"]["rounds"]
@@ -1172,12 +1204,12 @@ class TestHandleModify:
         assert "第1轮. 法师 5胜3负" in reply
         assert "第2轮. 牧师 10胜3负" in reply
         assert "第3轮. 猎人 7胜3负" in reply
-        assert "当前分数: 2005.0  均胜: 7.33" in reply
+        assert "当前分数: 2005.0  纯均胜: 7.33  旧版均胜: 7.33" in reply
 
         # 分数查询
         await br._handle_score_query(self.matcher, "111", "xiaoming")
         reply = self.matcher.finish.call_args[0][0]
-        assert "当前分数: 2005.0  均胜: 7.33" in reply
+        assert "当前分数: 2005.0  纯均胜: 7.33  旧版均胜: 7.33" in reply
 
         # 战绩分布 / 胜场分布：捕获传给绘图函数的数据
         captured = {}
@@ -1362,12 +1394,12 @@ class TestHandleInsert:
         assert "第2轮. 牧师 10胜3负" in reply
         assert "第3轮. 萨满祭司 3胜3负" in reply
         assert "第4轮. 猎人 7胜3负" in reply
-        assert "当前分数: 2144.5  均胜: 6.25" in reply
+        assert "当前分数: 2144.5  纯均胜: 6.25  旧版均胜: 6.25" in reply
 
         # 分数查询
         await br._handle_score_query(self.matcher, "111", "xiaoming")
         reply = self.matcher.finish.call_args[0][0]
-        assert "当前分数: 2144.5  均胜: 6.25" in reply
+        assert "当前分数: 2144.5  纯均胜: 6.25  旧版均胜: 6.25" in reply
 
         # 战绩分布 / 胜场分布：捕获传给绘图函数的数据
         captured = {}
@@ -1394,6 +1426,474 @@ class TestHandleInsert:
 # ============================================================
 # Integration tests
 # ============================================================
+
+class TestClearAndArchive:
+    @pytest.fixture(autouse=True)
+    def setup(self, monkeypatch):
+        self.tmpdir = Path(tempfile.mkdtemp())
+        monkeypatch.setattr(b, "DATA_DIR", self.tmpdir)
+        monkeypatch.setattr(br, "DATA_DIR", self.tmpdir)
+        b._bindings_cache = None
+        br._records_cache = None
+        self.matcher = AsyncMock()
+        yield
+        import shutil
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        b._bindings_cache = None
+        br._records_cache = None
+
+    def _bind(self, game_id, qq="111", name=None):
+        data = b._load_bindings()
+        data.setdefault("by_game_id", {})[game_id.lower()] = {
+            "qq": qq, "name": name or game_id,
+        }
+        b._save_bindings(data)
+
+    def _seed(self, wins_list, game_id="xiaoming"):
+        rounds = [
+            {"wins": w, "losses": 3, "class": "法师", "score": 0}
+            for w in wins_list
+        ]
+        br._recalc_scores(rounds)
+        data = br._load_records()
+        data.setdefault("by_game_id", {})[game_id] = {"rounds": rounds}
+        br._save_records(data)
+
+    def _seed_history(self, label, wins_list, game_id="xiaoming"):
+        rounds = [
+            {"wins": w, "losses": 3, "class": "法师", "score": 0}
+            for w in wins_list
+        ]
+        br._recalc_scores(rounds)
+        data = br._load_records()
+        entry = data.setdefault("by_game_id", {}).setdefault(game_id, {"rounds": []})
+        entry.setdefault("history", []).append({
+            "label": label,
+            "archived_at": "2026-12-01 20:00:00",
+            "rounds": rounds,
+        })
+        br._save_records(data)
+
+    @pytest.mark.asyncio
+    async def test_clear_removes_current_rounds(self):
+        self._bind("xiaoming", name="小明")
+        self._seed([5, 3, 7])
+
+        await br._handle_clear(self.matcher, "111", "xiaoming")
+        reply = self.matcher.finish.call_args[0][0]
+
+        assert "已清空" in reply
+        assert "3 轮" in reply
+        # 没有历史归档时整条账号记录被移除
+        assert "xiaoming" not in br._load_records()["by_game_id"]
+
+    @pytest.mark.asyncio
+    async def test_clear_keeps_history(self):
+        self._bind("xiaoming", name="小明")
+        self._seed([5, 3])
+        self._seed_history("第9赛季", [7, 7])
+
+        await br._handle_clear(self.matcher, "111", "xiaoming")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "已清空" in reply
+        assert "历史归档已保留" in reply
+
+        entry = br._load_records()["by_game_id"]["xiaoming"]
+        assert entry["rounds"] == []
+        assert [a["label"] for a in entry["history"]] == ["第9赛季"]
+
+    @pytest.mark.asyncio
+    async def test_clear_without_rounds_but_with_history(self):
+        self._bind("xiaoming", name="小明")
+        self._seed_history("第9赛季", [5])
+
+        await br._handle_clear(self.matcher, "111", "xiaoming")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "当前没有战绩" in reply
+        assert "1 个历史归档不受影响" in reply
+
+    @pytest.mark.asyncio
+    async def test_clear_requires_ownership(self):
+        self._bind("xiaoming", qq="999", name="小明")
+        self._seed([5])
+
+        await br._handle_clear(self.matcher, "111", "xiaoming")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "不在你的绑定列表中" in reply
+        assert len(br._load_records()["by_game_id"]["xiaoming"]["rounds"]) == 1
+
+    @pytest.mark.asyncio
+    async def test_clear_no_records(self):
+        self._bind("xiaoming", name="小明")
+        await br._handle_clear(self.matcher, "111", "xiaoming")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "还没有战绩记录" in reply
+
+    @pytest.mark.asyncio
+    async def test_archive_saves_snapshot_without_resetting(self):
+        self._bind("xiaoming", name="小明")
+        self._seed([5, 3, 7])
+
+        await br._handle_archive(self.matcher, "111", "xiaoming 第10赛季")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "已归档赛季「第10赛季」" in reply
+        assert "3 轮" in reply
+        assert "纯均胜: 5.0" in reply
+        assert "当前战绩未改动" in reply
+
+        entry = br._load_records()["by_game_id"]["xiaoming"]
+        assert len(entry["rounds"]) == 3
+        archived = entry["history"][0]
+        assert archived["label"] == "第10赛季"
+        assert [r["wins"] for r in archived["rounds"]] == [5, 3, 7]
+        assert archived["archived_at"]
+
+    @pytest.mark.asyncio
+    async def test_archive_defaults_to_first_binding(self):
+        self._bind("xiaoming", name="小明")
+        self._seed([7])
+
+        await br._handle_archive(self.matcher, "111", "第10赛季")
+        archived = br._load_records()["by_game_id"]["xiaoming"]["history"][0]
+        assert archived["label"] == "第10赛季"
+
+    @pytest.mark.asyncio
+    async def test_archive_overwrites_same_season(self):
+        self._bind("xiaoming", name="小明")
+        self._seed([5, 3])
+        await br._handle_archive(self.matcher, "111", "xiaoming 第10赛季")
+        await br._handle_upload(self.matcher, "111", "xiaoming 猎人 7")
+        await br._handle_archive(self.matcher, "111", "xiaoming 第10赛季")
+
+        reply = self.matcher.finish.call_args[0][0]
+        assert "已覆盖赛季「第10赛季」" in reply
+
+        entry = br._load_records()["by_game_id"]["xiaoming"]
+        assert len(entry["history"]) == 1
+        assert [r["wins"] for r in entry["history"][0]["rounds"]] == [5, 3, 7]
+
+    @pytest.mark.asyncio
+    async def test_archive_label_match_is_case_insensitive(self):
+        self._bind("xiaoming", name="小明")
+        self._seed([5])
+        await br._handle_archive(self.matcher, "111", "xiaoming S10")
+        await br._handle_archive(self.matcher, "111", "xiaoming s10")
+
+        entry = br._load_records()["by_game_id"]["xiaoming"]
+        assert len(entry["history"]) == 1
+        assert entry["history"][0]["label"] == "s10"
+
+    @pytest.mark.asyncio
+    async def test_archive_snapshot_is_immutable(self):
+        self._bind("xiaoming", name="小明")
+        self._seed([5, 3])
+        await br._handle_archive(self.matcher, "111", "xiaoming 第10赛季")
+        archived_before = [dict(r) for r in br._load_records()["by_game_id"]["xiaoming"]["history"][0]["rounds"]]
+
+        # 归档后继续上传，会原地重算当前轮次的 score/avg_wins
+        await br._handle_upload(self.matcher, "111", "xiaoming 猎人 7")
+        archived_after = br._load_records()["by_game_id"]["xiaoming"]["history"][0]["rounds"]
+        assert archived_after == archived_before
+
+    @pytest.mark.asyncio
+    async def test_archive_requires_season_name(self):
+        self._bind("xiaoming", name="小明")
+        self._seed([5])
+
+        await br._handle_archive(self.matcher, "111", "")
+        assert "请指定赛季名" in self.matcher.finish.call_args[0][0]
+
+        await br._handle_archive(self.matcher, "111", "xiaoming")
+        assert "请指定赛季名" in self.matcher.finish.call_args[0][0]
+
+    @pytest.mark.asyncio
+    async def test_archive_allows_spaces_in_label(self):
+        self._bind("xiaoming", name="小明")
+        self._seed([5])
+
+        await br._handle_archive(self.matcher, "111", "xiaoming 2026 秋季赛")
+        archived = br._load_records()["by_game_id"]["xiaoming"]["history"][0]
+        assert archived["label"] == "2026 秋季赛"
+
+    @pytest.mark.asyncio
+    async def test_archive_label_too_long(self):
+        self._bind("xiaoming", name="小明")
+        self._seed([5])
+
+        await br._handle_archive(self.matcher, "111", "xiaoming " + "x" * 31)
+        assert "赛季名过长" in self.matcher.finish.call_args[0][0]
+
+    @pytest.mark.asyncio
+    async def test_archive_no_current_rounds(self):
+        self._bind("xiaoming", name="小明")
+        await br._handle_archive(self.matcher, "111", "xiaoming 第10赛季")
+        assert "没有可归档的战绩" in self.matcher.finish.call_args[0][0]
+
+    @pytest.mark.asyncio
+    async def test_archive_requires_ownership(self):
+        self._bind("xiaoming", qq="999", name="小明")
+        self._seed([5])
+
+        await br._handle_archive(self.matcher, "111", "xiaoming 第10赛季")
+        assert "不在你的绑定列表中" in self.matcher.finish.call_args[0][0]
+
+    @pytest.mark.asyncio
+    async def test_archive_without_bindings(self):
+        await br._handle_archive(self.matcher, "111", "第10赛季")
+        assert "还没有绑定任何游戏账号" in self.matcher.finish.call_args[0][0]
+
+
+class TestHandlePastRecords:
+    @pytest.fixture(autouse=True)
+    def setup(self, monkeypatch):
+        self.tmpdir = Path(tempfile.mkdtemp())
+        monkeypatch.setattr(b, "DATA_DIR", self.tmpdir)
+        monkeypatch.setattr(br, "DATA_DIR", self.tmpdir)
+        b._bindings_cache = None
+        br._records_cache = None
+        self.matcher = AsyncMock()
+        yield
+        import shutil
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        b._bindings_cache = None
+        br._records_cache = None
+
+    def _bind(self, game_id, qq="111", name=None):
+        data = b._load_bindings()
+        data.setdefault("by_game_id", {})[game_id.lower()] = {
+            "qq": qq, "name": name or game_id,
+        }
+        b._save_bindings(data)
+
+    def _append_history(self, label, wins_list, game_id="xiaoming"):
+        rounds = [
+            {"wins": w, "losses": 3, "class": "法师", "score": 0}
+            for w in wins_list
+        ]
+        br._recalc_scores(rounds)
+        data = br._load_records()
+        entry = data.setdefault("by_game_id", {}).setdefault(game_id, {"rounds": []})
+        entry.setdefault("history", []).append({
+            "label": label,
+            "archived_at": "2026-12-01 20:00:00",
+            "rounds": rounds,
+        })
+        br._save_records(data)
+
+    def test_parse_past_args(self):
+        assert br._parse_past_args("") == ("", None)
+        assert br._parse_past_args("xiaoming") == ("xiaoming", None)
+        assert br._parse_past_args("xiaoming 2") == ("xiaoming", 2)
+        assert br._parse_past_args("2") == ("", 2)
+        # 职业/ID 自带数字时不应被误判为序号
+        assert br._parse_past_args("player2") == ("player2", None)
+        assert br._parse_past_args("player2 1") == ("player2", 1)
+
+    @pytest.mark.asyncio
+    async def test_list_archives(self):
+        self._append_history("第9赛季", [5, 3])
+        self._append_history("第10赛季", [7, 7, 7])
+
+        await br._handle_past_records(self.matcher, "111", "xiaoming")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "共2个归档" in reply
+        assert "第9赛季" in reply
+        assert "第10赛季" in reply
+        assert "纯均胜: 4.0" in reply
+        assert "纯均胜: 7.0" in reply
+        assert "旧版均胜" in reply
+        assert "最高分" in reply
+
+    @pytest.mark.asyncio
+    async def test_list_shows_only_recent_ten(self):
+        for season in range(1, 12):
+            self._append_history(f"第{season}赛季", [season % 12])
+
+        await br._handle_past_records(self.matcher, "111", "xiaoming")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "共11个归档，仅显示最近10个" in reply
+        assert "第11赛季" in reply
+        assert "第2赛季" in reply
+        assert "第1赛季" not in reply
+
+        # 旧归档仍可按序号查看明细
+        await br._handle_past_records(self.matcher, "111", "xiaoming 11")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "第1赛季" in reply
+
+    @pytest.mark.asyncio
+    async def test_detail_by_index(self):
+        self._append_history("第9赛季", [5, 3])
+        self._append_history("第10赛季", [7, 7, 7])
+
+        # 序号 1 = 最近一次归档
+        await br._handle_past_records(self.matcher, "111", "xiaoming 1")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "第10赛季" in reply
+        assert "第1轮. 法师 7胜3负" in reply
+        assert "第3轮. 法师 7胜3负" in reply
+        assert "纯均胜: 7.0" in reply
+        assert "第9赛季" not in reply
+
+        await br._handle_past_records(self.matcher, "111", "xiaoming 2")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "第9赛季" in reply
+        assert "纯均胜: 4.0" in reply
+
+    @pytest.mark.asyncio
+    async def test_index_only_uses_first_binding(self):
+        self._bind("xiaoming", name="小明")
+        self._append_history("第9赛季", [5])
+
+        await br._handle_past_records(self.matcher, "111", "1")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "第9赛季" in reply
+
+    @pytest.mark.asyncio
+    async def test_index_out_of_range(self):
+        self._append_history("第9赛季", [5])
+        await br._handle_past_records(self.matcher, "111", "xiaoming 2")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "超出范围" in reply
+
+    @pytest.mark.asyncio
+    async def test_no_history(self):
+        await br._handle_past_records(self.matcher, "111", "xiaoming")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "还没有历史战绩" in reply
+
+    @pytest.mark.asyncio
+    async def test_archive_then_clear_keeps_history(self):
+        self._bind("xiaoming", name="小明")
+        data = br._load_records()
+        rounds = [{"wins": 9, "losses": 3, "class": "猎人", "score": 0}]
+        br._recalc_scores(rounds)
+        data.setdefault("by_game_id", {})["xiaoming"] = {"rounds": rounds}
+        br._save_records(data)
+
+        await br._handle_archive(self.matcher, "111", "xiaoming 第10赛季")
+        await br._handle_clear(self.matcher, "111", "xiaoming")
+        assert br._load_records()["by_game_id"]["xiaoming"]["rounds"] == []
+
+        await br._handle_past_records(self.matcher, "111", "xiaoming 1")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "第10赛季" in reply
+        assert "第1轮. 猎人 9胜3负" in reply
+        assert "纯均胜: 9.0" in reply
+
+
+class TestHandleDeleteArchive:
+    @pytest.fixture(autouse=True)
+    def setup(self, monkeypatch):
+        self.tmpdir = Path(tempfile.mkdtemp())
+        monkeypatch.setattr(b, "DATA_DIR", self.tmpdir)
+        monkeypatch.setattr(br, "DATA_DIR", self.tmpdir)
+        b._bindings_cache = None
+        br._records_cache = None
+        self.matcher = AsyncMock()
+        yield
+        import shutil
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        b._bindings_cache = None
+        br._records_cache = None
+
+    def _bind(self, game_id, qq="111", name=None):
+        data = b._load_bindings()
+        data.setdefault("by_game_id", {})[game_id.lower()] = {
+            "qq": qq, "name": name or game_id,
+        }
+        b._save_bindings(data)
+
+    def _append_history(self, label, game_id="xiaoming"):
+        data = br._load_records()
+        entry = data.setdefault("by_game_id", {}).setdefault(game_id, {"rounds": []})
+        entry.setdefault("history", []).append({
+            "label": label,
+            "archived_at": "2026-12-01 20:00:00",
+            "rounds": [{"wins": 5, "losses": 3, "class": "法师",
+                        "score": 500.0, "avg_wins": 5.0}],
+        })
+        br._save_records(data)
+
+    @pytest.mark.asyncio
+    async def test_delete_latest_by_index_one(self):
+        self._bind("xiaoming", name="小明")
+        self._append_history("第9赛季")
+        self._append_history("第10赛季")
+
+        await br._handle_delete_archive(self.matcher, "111", "xiaoming 1")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "已删除 1 个归档" in reply
+        assert "第10赛季" in reply
+        assert "当前剩余 1 个归档" in reply
+
+        history = br._load_records()["by_game_id"]["xiaoming"]["history"]
+        assert [a["label"] for a in history] == ["第9赛季"]
+
+    @pytest.mark.asyncio
+    async def test_delete_multiple_newest_first(self):
+        self._bind("xiaoming", name="小明")
+        for label in ("第8赛季", "第9赛季", "第10赛季"):
+            self._append_history(label)
+
+        # 1=第10赛季, 3=第8赛季
+        await br._handle_delete_archive(self.matcher, "111", "xiaoming 1 3")
+        history = br._load_records()["by_game_id"]["xiaoming"]["history"]
+        assert [a["label"] for a in history] == ["第9赛季"]
+
+    @pytest.mark.asyncio
+    async def test_out_of_range_deletes_nothing(self):
+        self._bind("xiaoming", name="小明")
+        self._append_history("第9赛季")
+        self._append_history("第10赛季")
+
+        await br._handle_delete_archive(self.matcher, "111", "xiaoming 3")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "超出范围" in reply
+        assert len(br._load_records()["by_game_id"]["xiaoming"]["history"]) == 2
+
+    @pytest.mark.asyncio
+    async def test_default_binding_with_digits_only(self):
+        self._bind("xiaoming", name="小明")
+        self._append_history("第9赛季")
+        self._append_history("第10赛季")
+
+        await br._handle_delete_archive(self.matcher, "111", "1")
+        history = br._load_records()["by_game_id"]["xiaoming"]["history"]
+        assert [a["label"] for a in history] == ["第9赛季"]
+
+    @pytest.mark.asyncio
+    async def test_rejects_other_users_account(self):
+        self._bind("xiaoming", qq="999", name="小明")
+        self._append_history("第10赛季")
+
+        await br._handle_delete_archive(self.matcher, "111", "xiaoming 1")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "不在你的绑定列表中" in reply
+        assert len(br._load_records()["by_game_id"]["xiaoming"]["history"]) == 1
+
+    @pytest.mark.asyncio
+    async def test_no_history(self):
+        self._bind("xiaoming", name="小明")
+        await br._handle_delete_archive(self.matcher, "111", "xiaoming 1")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "还没有历史归档" in reply
+
+    @pytest.mark.asyncio
+    async def test_invalid_index(self):
+        self._bind("xiaoming", name="小明")
+        self._append_history("第10赛季")
+        await br._handle_delete_archive(self.matcher, "111", "xiaoming abc")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "不是有效数字" in reply
+
+    @pytest.mark.asyncio
+    async def test_deleting_all_removes_empty_entry(self):
+        self._bind("xiaoming", name="小明")
+        self._append_history("第10赛季")
+        await br._handle_delete_archive(self.matcher, "111", "xiaoming 1")
+        assert "xiaoming" not in br._load_records()["by_game_id"]
+
 
 class TestScoreCurve:
     @pytest.fixture(autouse=True)

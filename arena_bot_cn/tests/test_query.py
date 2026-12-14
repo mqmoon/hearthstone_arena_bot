@@ -1391,3 +1391,20 @@ class TestQueryCareerStats:
 
         reply = matcher.finish.call_args[0][0]
         assert "暂无前100名记录" in reply
+
+
+# ============================================================
+# Tutorial text — keep the help in sync with the commands
+# ============================================================
+
+class TestTutorialText:
+    def test_mentions_archive_and_average_features(self):
+        text = q.TUTORIAL_TEXT
+        for token in (
+            "归档战绩", "保存战绩", "历史战绩", "往期战绩", "赛季战绩",
+            "删除归档", "删除历史", "纯均胜", "旧版均胜", "历史归档",
+        ):
+            assert token in text
+
+    def test_clear_is_documented_as_keeping_archives(self):
+        assert "清空当前战绩（历史归档不受影响）" in q.TUTORIAL_TEXT

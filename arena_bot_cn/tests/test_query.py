@@ -1659,14 +1659,16 @@ class TestCutoffTrend:
 
         await q._handle_cutoff_trend(self.matcher, "10")
 
-        text = self.matcher.send.call_args[0][0]
+        message = self.matcher.finish.call_args[0][0]
+        text = message.extract_plain_text()
         assert "分数线趋势" in text
         assert "快照: 3 个" in text
         assert "图表: 6小时档" in text
         assert "前10: 9100（较上次 +50，较首次 +100）" in text
         assert "前25: 8400（较上次 -100，较首次 -100）" in text
-        image = self.matcher.finish.call_args[0][0]
-        assert image.type == "image"
+        images = [seg for seg in message if seg.type == "image"]
+        assert len(images) == 1
+        self.matcher.send.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_no_font_falls_back_to_text(self):
@@ -1702,6 +1704,39 @@ class TestCutoffTrend:
         reply = self.matcher.finish.call_args[0][0]
         assert "第8赛季" in reply
         assert "前10: 7100" in reply
+
+    def _hourly_entries(self, count):
+        base = datetime(2026, 12, 1, 0, 0, 0)
+        return [
+            {
+                "ts": (base + timedelta(hours=i)).strftime("%Y-%m-%d %H:%M:%S"),
+                "scores": {"10": 9000 + i},
+            }
+            for i in range(count)
+        ]
+
+    @pytest.mark.asyncio
+    async def test_forced_six_hour_tier(self):
+        self._seed(entries=self._hourly_entries(30))
+        self.monkeypatch.setattr(q, "CHART_FONT_PATH", None)
+        await q._handle_cutoff_trend(self.matcher, "6h")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "图表: 6小时档" in reply
+
+    @pytest.mark.asyncio
+    async def test_forced_one_hour_tier(self):
+        self._seed(entries=self._hourly_entries(30))
+        self.monkeypatch.setattr(q, "CHART_FONT_PATH", None)
+        await q._handle_cutoff_trend(self.matcher, "1h")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "图表: 1小时档" in reply
+        assert "仅显示最近一段" in reply
+
+    @pytest.mark.asyncio
+    async def test_conflicting_tiers(self):
+        await q._handle_cutoff_trend(self.matcher, "1h 6h")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "档位只能选一个" in reply
 
 
 class TestCutoffTrendView:
@@ -1812,7 +1847,7 @@ class TestTutorialText:
             "归档战绩", "保存战绩", "历史战绩", "往期战绩", "赛季战绩",
             "删除归档", "删除历史", "纯均胜", "旧版均胜", "历史归档",
             "分数线趋势", "分数线走势", "自动抓取最新数据",
-            "1小时/6小时两档", "只画最近一段",
+            "1小时/6小时两档", "只画最近一段", "1h|6h", "自动选",
         ):
             assert token in text
 

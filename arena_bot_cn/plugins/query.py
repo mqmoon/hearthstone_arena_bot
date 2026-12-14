@@ -140,9 +140,11 @@ TUTORIAL_TEXT = """【竞技场查询 Bot 使用指引】
 分数线（分数线 / cutoff / cutoffs）
   分数线 [赛季]              → 前10/25/50/100/500分数线（默认最新，赛季 1~10）
   分数线 5                  → 第5赛季分数线
-  分数线趋势 [赛季]          → 历史分数线走势图（别名：分数线走势）
+  分数线趋势 [赛季] [1h|6h]   → 历史分数线走势图（别名：分数线走势）
                             → 自动抓取最新数据；1小时/6小时两档，每个点标分数
-                            → 点太密时只画最近一段；至少需要 2 个快照
+                            → 不写档位时自动选；点太密时只画最近一段
+  分数线趋势 10 6h           → 指定第10赛季、6小时档
+                            → 至少需要 2 个快照
 
 玩家生涯（生涯 / career）
   生涯 玩家名               → 所有赛季排名记录 + 前100名次达成统计
@@ -1080,12 +1082,26 @@ def _resample_history(history: list[dict], step_seconds: int) -> list[dict]:
     ]
 
 
-def _select_trend_view(history: list[dict]) -> tuple[list[dict], str, bool]:
+def _select_trend_view(
+    history: list[dict], preferred_tier: int | None = None
+) -> tuple[list[dict], str, bool]:
     """Pick the 1-hour or 6-hour tier and, if needed, the most recent window.
 
     Every plotted point gets its score printed, so the view is capped at
     TREND_MAX_LABELED_POINTS to keep neighbouring labels from overlapping.
     """
+    if preferred_tier == 3600:
+        hourly = _resample_history(history, 3600)
+        if len(hourly) <= TREND_MAX_LABELED_POINTS:
+            return hourly, "1小时", False
+        return hourly[-TREND_MAX_LABELED_POINTS:], "1小时", True
+
+    if preferred_tier == 6 * 3600:
+        six_hourly = _resample_history(history, 6 * 3600)
+        if len(six_hourly) <= TREND_MAX_LABELED_POINTS:
+            return six_hourly, "6小时", False
+        return six_hourly[-TREND_MAX_LABELED_POINTS:], "6小时", True
+
     raw_gap = _snapshot_median_gap(history)
     if raw_gap is not None and raw_gap >= 6 * 3600:
         # The data itself is already at 6-hour (or sparser) resolution;
@@ -1133,6 +1149,30 @@ def _parse_cutoff_season(user_input: str) -> tuple[str, str]:
         if 1 <= num <= int(_latest_new):
             return str(num), str(num)
     return _latest_new, "最新赛季"
+
+
+TREND_TIER_ALIASES = {
+    "1h": 3600, "1小时": 3600,
+    "6h": 6 * 3600, "6小时": 6 * 3600,
+}
+
+
+def _parse_trend_args(user_input: str) -> tuple[str, str, int | None, str | None]:
+    """Parse [赛季] [1h|6h] for 分数线趋势; tier is optional."""
+    tier = None
+    season_tokens = []
+    for token in user_input.split():
+        key = token.lower()
+        if key in TREND_TIER_ALIASES:
+            value = TREND_TIER_ALIASES[key]
+            if tier is not None and tier != value:
+                return _latest_new, "最新赛季", None, "档位只能选一个（1h 或 6h）。"
+            tier = value
+        else:
+            season_tokens.append(token)
+
+    season_id, season_name = _parse_cutoff_season(" ".join(season_tokens))
+    return season_id, season_name, tier, None
 
 
 def _format_cutoff_trend(
@@ -1272,7 +1312,11 @@ def _generate_cutoff_trend_chart(
 
 
 async def _handle_cutoff_trend(matcher, user_input: str):
-    season_id, season_name = _parse_cutoff_season(user_input)
+    season_id, season_name, preferred_tier, error = _parse_trend_args(user_input)
+    if error:
+        await matcher.finish(error)
+        return
+
     refresh_ok = True
     if season_id == _latest_new:
         refresh_ok = await _refresh_latest_cutoff_snapshot()
@@ -1293,7 +1337,7 @@ async def _handle_cutoff_trend(matcher, user_input: str):
         await matcher.finish(message)
         return
 
-    view, tier, windowed = _select_trend_view(history)
+    view, tier, windowed = _select_trend_view(history, preferred_tier)
     text = _format_cutoff_trend(history, season_name, (view, tier, windowed))
     if not refresh_ok:
         text += "\n（最新快照抓取失败，仅显示已记录的数据。）"
@@ -1318,8 +1362,9 @@ async def _handle_cutoff_trend(matcher, user_input: str):
         await matcher.finish(text + "\n（趋势图生成失败，已省略。）")
         return
 
-    await matcher.send(text)
-    await matcher.finish(MessageSegment.image(file=chart_path))
+    await matcher.finish(
+        MessageSegment.text(text + "\n") + MessageSegment.image(file=chart_path)
+    )
 
 
 @cutoff_cmd.handle()

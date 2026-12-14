@@ -1457,7 +1457,8 @@ class TestCutoffSnapshots:
             )
         entries = q._load_cutoff_history()["undergroundarena"]["10"]
         assert len(entries) == 3
-        assert [e["scores"]["10"] for e in entries] == [9002, 9003, 9004]
+        # 最早的快照作为赛季锚点保留，其余只留最近窗口
+        assert [e["scores"]["10"] for e in entries] == [9000, 9003, 9004]
 
     def test_corrupt_file_returns_empty(self):
         (self.tmpdir / q.CUTOFF_HISTORY_FILENAME).write_text("{bad", encoding="utf-8")
@@ -1517,6 +1518,75 @@ class TestHandleCutoff:
         assert "第10名" in self.matcher.finish.call_args[0][0]
 
 
+class TestRefreshCutoffSnapshot:
+    @pytest.fixture(autouse=True)
+    def setup(self, monkeypatch):
+        self.tmpdir = Path(tempfile.mkdtemp())
+        monkeypatch.setattr(q, "DATA_DIR", self.tmpdir)
+        q._cutoff_history_cache = None
+        self.monkeypatch = monkeypatch
+        yield
+        import shutil
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        q._cutoff_history_cache = None
+
+    def _players(self):
+        return [{"battle_tag": f"P{i}#1", "score": 10000 - i} for i in range(600)]
+
+    def _seed(self, ts):
+        q._cutoff_history_cache = {
+            "undergroundarena": {
+                "10": [{"ts": ts, "scores": {"10": 9000}}],
+            }
+        }
+
+    @pytest.mark.asyncio
+    async def test_skips_fetch_when_latest_snapshot_is_fresh(self):
+        self._seed(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        fetch = AsyncMock(return_value=self._players())
+        self.monkeypatch.setattr(q, "_fetch_all_pages", fetch)
+
+        assert await q._refresh_latest_cutoff_snapshot() is True
+        fetch.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_fetches_and_records_without_history(self):
+        fetch = AsyncMock(return_value=self._players())
+        self.monkeypatch.setattr(q, "_fetch_all_pages", fetch)
+
+        assert await q._refresh_latest_cutoff_snapshot() is True
+        fetch.assert_awaited()
+        history = q._load_cutoff_history()["undergroundarena"]["10"]
+        assert len(history) == 1
+        assert history[0]["scores"]["10"] == 9991
+
+    @pytest.mark.asyncio
+    async def test_fetches_when_snapshot_is_stale(self):
+        self._seed("2020-01-01 00:00:00")
+        self.monkeypatch.setattr(q, "_fetch_all_pages", AsyncMock(return_value=self._players()))
+
+        assert await q._refresh_latest_cutoff_snapshot() is True
+        assert len(q._load_cutoff_history()["undergroundarena"]["10"]) == 2
+
+    @pytest.mark.asyncio
+    async def test_fetch_failure_returns_false(self):
+        async def boom(*args, **kwargs):
+            raise RuntimeError("network down")
+
+        self.monkeypatch.setattr(q, "_fetch_all_pages", boom)
+        assert await q._refresh_latest_cutoff_snapshot() is False
+
+    @pytest.mark.asyncio
+    async def test_record_failure_returns_false(self):
+        self.monkeypatch.setattr(q, "_fetch_all_pages", AsyncMock(return_value=self._players()))
+
+        def bad_record(*args, **kwargs):
+            raise RuntimeError("disk full")
+
+        self.monkeypatch.setattr(q, "_record_cutoff_snapshot", bad_record)
+        assert await q._refresh_latest_cutoff_snapshot() is False
+
+
 class TestCutoffTrend:
     @pytest.fixture(autouse=True)
     def setup(self, monkeypatch):
@@ -1525,6 +1595,8 @@ class TestCutoffTrend:
         q._cutoff_history_cache = None
         self.matcher = AsyncMock()
         self.monkeypatch = monkeypatch
+        self.refresh = AsyncMock(return_value=True)
+        monkeypatch.setattr(q, "_refresh_latest_cutoff_snapshot", self.refresh)
         yield
         import shutil
         shutil.rmtree(self.tmpdir, ignore_errors=True)
@@ -1547,6 +1619,25 @@ class TestCutoffTrend:
         reply = self.matcher.finish.call_args[0][0]
         assert "还没有" in reply
         assert "分数线" in reply
+        self.refresh.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_refresh_failure_without_history(self):
+        self.refresh.return_value = False
+        await q._handle_cutoff_trend(self.matcher, "10")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "抓取失败" in reply
+
+    @pytest.mark.asyncio
+    async def test_refresh_failure_keeps_existing_history(self):
+        self._seed()
+        self.refresh.return_value = False
+        self.monkeypatch.setattr(q, "CHART_FONT_PATH", None)
+
+        await q._handle_cutoff_trend(self.matcher, "10")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "抓取失败" in reply
+        assert "前10: 9100" in reply
 
     @pytest.mark.asyncio
     async def test_single_snapshot(self):
@@ -1710,7 +1801,7 @@ class TestTutorialText:
         for token in (
             "归档战绩", "保存战绩", "历史战绩", "往期战绩", "赛季战绩",
             "删除归档", "删除历史", "纯均胜", "旧版均胜", "历史归档",
-            "分数线趋势",
+            "分数线趋势", "自动抓取最新数据",
         ):
             assert token in text
 

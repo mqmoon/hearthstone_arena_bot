@@ -19,6 +19,7 @@ from nonebot.exception import FinishedException
 
 from arena_bot_cn.chart_fonts import CHART_FONT_PATH
 from arena_bot_cn.plugins.bind_account import _get_bindings_for_qq, _find_binding_by_game_id
+from arena_bot_cn.storage import atomic_write_json
 
 DATA_DIR = Path(__file__).parent.parent.parent / "data" / "arena_bot_cn"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -130,9 +131,7 @@ def _load_records() -> dict:
 
 def _save_records(data: dict) -> None:
     global _records_cache
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    with open(DATA_DIR / "battle_records.json", "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    atomic_write_json(DATA_DIR / "battle_records.json", data)
     with _records_cache_lock:
         _records_cache = data
 

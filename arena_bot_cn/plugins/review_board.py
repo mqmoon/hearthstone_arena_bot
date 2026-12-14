@@ -23,6 +23,8 @@ from nonebot.params import CommandArg
 from nonebot.log import logger
 from nonebot.exception import FinishedException
 
+from arena_bot_cn.storage import atomic_write_json
+
 DATA_DIR = Path(__file__).parent.parent.parent / "data" / "arena_bot_cn"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -115,9 +117,7 @@ def _load_records() -> list[dict]:
 
 def _save_records(records: list[dict]) -> None:
     global _records_cache
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    with open(DATA_DIR / RECORDS_FILENAME, "w", encoding="utf-8") as f:
-        json.dump({"records": records}, f, ensure_ascii=False, indent=2)
+    atomic_write_json(DATA_DIR / RECORDS_FILENAME, {"records": records})
     with _records_cache_lock:
         _records_cache = records
 

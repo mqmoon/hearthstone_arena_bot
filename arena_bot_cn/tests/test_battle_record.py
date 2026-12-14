@@ -1558,6 +1558,18 @@ class TestClearAndArchive:
         assert archived["label"] == "第10赛季"
 
     @pytest.mark.asyncio
+    async def test_archive_survives_cache_reset(self):
+        self._bind("xiaoming", name="小明")
+        self._seed([5, 3])
+        await br._handle_archive(self.matcher, "111", "第10赛季")
+
+        # 模拟重启：清掉内存缓存，只靠磁盘 JSON 恢复
+        br._records_cache = None
+        entry = br._load_records()["by_game_id"]["xiaoming"]
+        assert entry["history"][0]["label"] == "第10赛季"
+        assert [r["wins"] for r in entry["history"][0]["rounds"]] == [5, 3]
+
+    @pytest.mark.asyncio
     async def test_archive_overwrites_same_season(self):
         self._bind("xiaoming", name="小明")
         self._seed([5, 3])

@@ -8,6 +8,8 @@ from nonebot.params import CommandArg
 from nonebot.log import logger
 from nonebot.exception import FinishedException
 
+from arena_bot_cn.storage import atomic_write_json
+
 DATA_DIR = Path(__file__).parent.parent.parent / "data" / "arena_bot_cn"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -41,9 +43,7 @@ def _load_bindings() -> dict:
 
 def _save_bindings(data: dict) -> None:
     global _bindings_cache
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    with open(DATA_DIR / "bindings.json", "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    atomic_write_json(DATA_DIR / "bindings.json", data)
     with _bindings_cache_lock:
         _bindings_cache = data
 

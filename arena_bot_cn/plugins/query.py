@@ -22,6 +22,7 @@ from nonebot.exception import FinishedException
 
 from arena_bot_cn.chart_fonts import CHART_FONT_PATH
 from arena_bot_cn.plugins.bind_account import _fuzzy_find_bindings, _find_binding_by_game_id, _get_bindings_for_qq
+from arena_bot_cn.storage import atomic_write_json
 
 DATA_DIR = Path(__file__).parent.parent.parent / "data" / "arena_bot_cn"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -34,7 +35,10 @@ PAGE_SIZE = 25  # players per page in the Blizzard API
 CUTOFF_HISTORY_FILENAME = "cutoff_history.json"
 CUTOFF_TIME_FMT = "%Y-%m-%d %H:%M:%S"
 CUTOFF_SNAPSHOT_INTERVAL = 3600  # seconds between two recorded snapshots
-MAX_CUTOFF_SNAPSHOTS = 2000  # per mode/season, ~83 days at hourly resolution
+# 18 plotted points at the 6-hour tier span ~4.5 days, i.e. ~110 hourly
+# snapshots. 120 keeps that view plus a little slack, and the oldest entry
+# is retained as the season anchor for the "较首次" comparison.
+MAX_CUTOFF_SNAPSHOTS = 120
 
 # Trend chart sampling: only two tiers, 1 hour and 6 hours. Every plotted
 # point is labelled with its score, so the view is capped at a point count
@@ -136,7 +140,7 @@ TUTORIAL_TEXT = """【竞技场查询 Bot 使用指引】
 分数线（分数线 / cutoff / cutoffs）
   分数线                    → 最新赛季前10/25/50/100/500分数线
   分数线 5                  → 第5赛季分数线
-  分数线趋势 [赛季]          → 已记录快照的分数线走势（先查过「分数线」才有数据）
+  分数线趋势 [赛季]          → 分数线走势（自动抓取最新数据；至少需 2 个快照）
 
 玩家生涯（生涯 / career）
   生涯 玩家名               → 所有赛季排名记录 + 前100名次达成统计
@@ -910,9 +914,7 @@ def _load_cutoff_history() -> dict:
 
 def _save_cutoff_history(data: dict) -> None:
     global _cutoff_history_cache
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    with open(DATA_DIR / CUTOFF_HISTORY_FILENAME, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    atomic_write_json(DATA_DIR / CUTOFF_HISTORY_FILENAME, data)
     with _cutoff_history_lock:
         _cutoff_history_cache = data
 
@@ -956,8 +958,57 @@ def _record_cutoff_snapshot(
         "scores": {str(k): v for k, v in scores.items()},
     })
     if len(entries) > MAX_CUTOFF_SNAPSHOTS:
-        del entries[:-MAX_CUTOFF_SNAPSHOTS]
+        # Keep the oldest snapshot as the season anchor, plus the recent
+        # window the trend chart can actually use.
+        entries[:] = [entries[0]] + entries[-(MAX_CUTOFF_SNAPSHOTS - 1):]
     _save_cutoff_history(data)
+    return True
+
+
+def _latest_snapshot_age(mode: str, season_id: str) -> float | None:
+    entries = _load_cutoff_history().get(mode, {}).get(season_id, [])
+    if not entries:
+        return None
+    try:
+        last_ts = datetime.strptime(
+            str(entries[-1].get("ts", "")), CUTOFF_TIME_FMT
+        ).timestamp()
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, time.time() - last_ts)
+
+
+async def _refresh_latest_cutoff_snapshot() -> bool:
+    """Record a fresh cutoff snapshot if the latest one is stale.
+
+    分数线趋势 calls this so that after a restart (even one that lost some
+    snapshots) the chart still gets the current leaderboard data.
+    """
+    mode = "undergroundarena"
+    season_id = _latest_new
+    age = _latest_snapshot_age(mode, season_id)
+    if age is not None and age < CUTOFF_SNAPSHOT_INTERVAL:
+        return True
+
+    try:
+        players = await _fetch_all_pages(
+            mode,
+            season_id,
+            CUTOFF_PAGES,
+            use_cache=True,
+            ttl=_resolve_cache_ttl(mode, season_id),
+        )
+    except Exception as e:
+        logger.warning(f"分数线趋势刷新失败: {e}")
+        return False
+
+    if not players:
+        return False
+    try:
+        _record_cutoff_snapshot(mode, season_id, _extract_cutoff_scores(players))
+    except Exception as e:
+        logger.warning(f"分数线趋势快照记录失败: {e}")
+        return False
     return True
 
 
@@ -1217,18 +1268,30 @@ def _generate_cutoff_trend_chart(
 
 async def _handle_cutoff_trend(matcher, user_input: str):
     season_id, season_name = _parse_cutoff_season(user_input)
+    refresh_ok = True
+    if season_id == _latest_new:
+        refresh_ok = await _refresh_latest_cutoff_snapshot()
     history = _load_cutoff_history().get("undergroundarena", {}).get(season_id, [])
 
     if not history:
-        await matcher.finish(
-            f"还没有{_season_display(season_name)}的分数线快照。\n"
-            f"每次查询「分数线」会自动记录一条（1 小时内不重复），"
-            f"积累 2 个以上后即可查看趋势。"
-        )
+        if refresh_ok:
+            message = (
+                f"还没有{_season_display(season_name)}的分数线快照。\n"
+                f"每次查询「分数线」会自动记录一条（1 小时内不重复），"
+                f"积累 2 个以上后即可查看趋势。"
+            )
+        else:
+            message = (
+                f"最新分数线数据抓取失败，且还没有{_season_display(season_name)}的本地快照。\n"
+                f"请稍后再试。"
+            )
+        await matcher.finish(message)
         return
 
     view, tier, windowed = _select_trend_view(history)
     text = _format_cutoff_trend(history, season_name, (view, tier, windowed))
+    if not refresh_ok:
+        text += "\n（最新快照抓取失败，仅显示已记录的数据。）"
     if len(history) < 2:
         await matcher.finish(text)
         return

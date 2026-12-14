@@ -1108,8 +1108,11 @@ def _select_trend_view(history: list[dict]) -> tuple[list[dict], str, bool]:
 
 
 def _trend_axis_format(view: list[dict]) -> str:
-    span = _snapshot_span(view)
-    return "%H:%M" if span <= 2 * 86400 else "%m-%d\n%H:%M"
+    times = _snapshot_times(view)
+    if len(times) >= 2:
+        # Time-only labels repeat once the chart crosses midnight.
+        return "%m-%d\n%H:%M" if times[0].date() != times[-1].date() else "%H:%M"
+    return "%H:%M"
 
 
 def _format_trend_view(view: list[dict], tier: str, windowed: bool) -> str | None:

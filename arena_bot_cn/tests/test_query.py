@@ -1778,6 +1778,16 @@ class TestCutoffTrendView:
         view, _, _ = q._select_trend_view(hourly)
         assert q._trend_axis_format(view) == "%H:%M"
 
+        # 即使总跨度不到 2 天，只要跨过午夜就必须带日期
+        crossing = self._history(6, 1, start="2026-12-01 20:00:00")
+        view, _, _ = q._select_trend_view(crossing)
+        assert q._trend_axis_format(view) == "%m-%d\n%H:%M"
+
+        # 正好跨两天
+        two_days = self._history(9, 6)
+        view, _, _ = q._select_trend_view(two_days)
+        assert q._trend_axis_format(view) == "%m-%d\n%H:%M"
+
         dense = self._history(30 * 24, 1)
         view, _, _ = q._select_trend_view(dense)
         assert q._trend_axis_format(view) == "%m-%d\n%H:%M"

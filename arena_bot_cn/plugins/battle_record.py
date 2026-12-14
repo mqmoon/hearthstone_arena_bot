@@ -90,6 +90,7 @@ score_query_cmd = on_command("分数查询", aliases={"score", "盒分数"}, pri
 pk_cmd = on_command("与菜逼PK", priority=10, block=True)
 any_pk_cmd = on_command("PK", aliases={"pk", "任意PK", "anypk"}, priority=10, block=True)
 win_dist_cmd = on_command("胜场分布", aliases={"windist"}, priority=10, block=True)
+score_curve_cmd = on_command("分数曲线", aliases={"曲线", "scorecurve"}, priority=10, block=True)
 
 
 # ============================================================
@@ -850,6 +851,41 @@ def _generate_win_distribution_chart(rounds: list[dict], game_name: str, score: 
     return Path(tmp.name)
 
 
+def _generate_score_curve_chart(rounds: list[dict], game_name: str, score: float, avg_wins: float) -> Path:
+    """Generate score-vs-round line chart. Returns PNG path."""
+    xs = list(range(1, len(rounds) + 1))
+    ys = [float(r.get("score", 0)) for r in rounds]
+
+    font_prop = font_manager.FontProperties(fname=CHART_FONT_PATH, size=10)
+    title_font = font_manager.FontProperties(fname=CHART_FONT_PATH, size=13)
+
+    fig, ax = plt.subplots(figsize=(10, 6))
+    ax.plot(xs, ys, color="#4C72B0", linewidth=2, marker="o", markersize=4)
+
+    ax.set_xlabel("轮次", fontproperties=font_prop)
+    ax.set_ylabel("分数", fontproperties=font_prop)
+    ax.set_ylim(bottom=0)
+
+    # Keep the x axis readable when there are many rounds.
+    step = max(1, (len(xs) + 9) // 10)
+    ticks = [x for x in xs if (x - 1) % step == 0 or x == xs[-1]]
+    ax.set_xticks(ticks)
+    ax.set_xticklabels([str(t) for t in ticks], fontproperties=font_prop)
+
+    ax.set_title(
+        f"{game_name}  分数曲线\n分数: {score}  均胜: {avg_wins}",
+        fontproperties=title_font,
+        pad=18,
+    )
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+    tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+    fig.savefig(tmp.name, dpi=150, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+    return Path(tmp.name)
+
+
 async def _handle_class_distribution(matcher, qq: str, user_input: str, raw_message: Message | None = None):
     if CHART_FONT_PATH is None:
         await matcher.finish("系统未找到中文字体，无法生成柱状图。请联系管理员安装中文字体。")
@@ -903,6 +939,35 @@ async def _handle_win_distribution(matcher, qq: str, user_input: str, raw_messag
 
     chart_path = await asyncio.to_thread(
         _generate_win_distribution_chart, rounds, display_name, score, avg
+    )
+
+    await matcher.finish(MessageSegment.image(file=chart_path))
+
+
+async def _handle_score_curve(matcher, qq: str, user_input: str, raw_message: Message | None = None):
+    if CHART_FONT_PATH is None:
+        await matcher.finish("系统未找到中文字体，无法生成分数曲线。请联系管理员安装中文字体。")
+        return
+
+    game_id_lower, display_name, error = _resolve_game_id_lookup(user_input, qq, raw_message)
+    if error:
+        await matcher.finish(error)
+        return
+
+    data = _load_records()
+    entry = data.get("by_game_id", {}).get(game_id_lower)
+
+    if entry is None or not entry.get("rounds"):
+        await matcher.finish(f"游戏账号【{display_name}】还没有战绩记录。")
+        return
+
+    rounds = entry["rounds"]
+    latest = rounds[-1]
+    score = latest["score"]
+    avg = latest.get("avg_wins", 0)
+
+    chart_path = await asyncio.to_thread(
+        _generate_score_curve_chart, rounds, display_name, score, avg
     )
 
     await matcher.finish(MessageSegment.image(file=chart_path))
@@ -1192,3 +1257,16 @@ async def handle_win_distribution(event: MessageEvent, args: Message = CommandAr
     except Exception as e:
         logger.error(f"胜场分布操作报错: {e}")
         await win_dist_cmd.finish("胜场分布生成发生未知错误，请联系管理员。")
+
+
+@score_curve_cmd.handle()
+async def handle_score_curve(event: MessageEvent, args: Message = CommandArg()):
+    user_input = args.extract_plain_text().strip()
+    qq = event.get_user_id()
+    try:
+        await _handle_score_curve(score_curve_cmd, qq, user_input, args)
+    except FinishedException:
+        raise
+    except Exception as e:
+        logger.error(f"分数曲线操作报错: {e}")
+        await score_curve_cmd.finish("分数曲线生成发生未知错误，请联系管理员。")

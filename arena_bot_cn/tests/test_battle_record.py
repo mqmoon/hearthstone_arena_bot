@@ -1395,6 +1395,65 @@ class TestHandleInsert:
 # Integration tests
 # ============================================================
 
+class TestScoreCurve:
+    @pytest.fixture(autouse=True)
+    def setup(self, monkeypatch):
+        self.tmpdir = Path(tempfile.mkdtemp())
+        monkeypatch.setattr(b, "DATA_DIR", self.tmpdir)
+        monkeypatch.setattr(br, "DATA_DIR", self.tmpdir)
+        b._bindings_cache = None
+        br._records_cache = None
+        self.matcher = AsyncMock()
+        self.monkeypatch = monkeypatch
+        yield
+        import shutil
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        b._bindings_cache = None
+        br._records_cache = None
+
+    def _seed(self, rounds):
+        data = br._load_records()
+        data["by_game_id"]["xiaoming"] = {"rounds": rounds}
+        br._save_records(data)
+
+    @pytest.mark.asyncio
+    async def test_handler_sends_image_and_passes_data(self):
+        rounds = [
+            {"wins": 5, "losses": 3, "class": "法师", "score": 500.0, "avg_wins": 5.0},
+            {"wins": 7, "losses": 3, "class": "牧师", "score": 730.0, "avg_wins": 6.0},
+        ]
+        self._seed(rounds)
+        captured = {}
+
+        def fake_chart(rs, name, score, avg):
+            captured.update(rounds=rs, name=name, score=score, avg=avg)
+            return Path("/tmp/fake-curve.png")
+
+        self.monkeypatch.setattr(br, "CHART_FONT_PATH", "fake-font")
+        self.monkeypatch.setattr(br, "_generate_score_curve_chart", fake_chart)
+
+        await br._handle_score_curve(self.matcher, "111", "xiaoming")
+
+        assert captured["name"] == "xiaoming"
+        assert captured["score"] == 730.0
+        assert captured["avg"] == 6.0
+        assert captured["rounds"] == rounds
+        image = self.matcher.finish.call_args[0][0]
+        assert image.type == "image"
+
+    @pytest.mark.asyncio
+    async def test_handler_missing_font(self):
+        self.monkeypatch.setattr(br, "CHART_FONT_PATH", None)
+        await br._handle_score_curve(self.matcher, "111", "xiaoming")
+        assert "中文字体" in self.matcher.finish.call_args[0][0]
+
+    @pytest.mark.asyncio
+    async def test_handler_no_records(self):
+        self.monkeypatch.setattr(br, "CHART_FONT_PATH", "fake-font")
+        await br._handle_score_curve(self.matcher, "111", "xiaoming")
+        assert "还没有战绩记录" in self.matcher.finish.call_args[0][0]
+
+
 class TestIntegration:
     @pytest.fixture(autouse=True)
     def setup(self, monkeypatch):

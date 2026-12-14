@@ -31,9 +31,12 @@ def _seed(path: Path, records: list[dict]):
     rb._records_cache = None
 
 
-def _rec(student="浅陌", reviewer="浮生若梦", cls="牧师", games=1, added_at="2026-12-10 20:15:00"):
-    return {"student": student, "reviewer": reviewer, "class": cls,
-            "games": games, "added_at": added_at}
+def _rec(student="浅陌", reviewer="浮生若梦", cls="牧师", games=1,
+         added_at="2026-12-10 20:15:00", status="pending", **extra):
+    rec = {"student": student, "reviewer": reviewer, "class": cls,
+           "games": games, "added_at": added_at, "status": status}
+    rec.update(extra)
+    return rec
 
 
 # ============================================================
@@ -90,7 +93,8 @@ class TestParseUpload:
     def test_three_tokens_default_one_game(self):
         rec, err = rb._parse_upload_args("浅陌 浮生若梦 牧师")
         assert err is None
-        assert rec == {"student": "浅陌", "reviewer": "浮生若梦", "class": "牧师", "games": 1}
+        assert rec == {"student": "浅陌", "reviewer": "浮生若梦", "class": "牧师",
+                       "games": 1, "status": "pending"}
 
     def test_four_tokens_games(self):
         rec, err = rb._parse_upload_args("皮皮 阿强 死骑 3局")
@@ -108,8 +112,47 @@ class TestParseUpload:
         assert rec["class"] == "死亡骑士"
         assert rec["games"] == 3
 
+    def test_reviewer_optional(self):
+        rec, err = rb._parse_upload_args("浅陌 牧师")
+        assert err is None
+        assert rec["reviewer"] == ""
+        assert rec["class"] == "牧师"
+        assert rec["games"] == 1
+
+    def test_reviewer_optional_with_games(self):
+        rec, err = rb._parse_upload_args("浅陌 牧师 3局")
+        assert err is None
+        assert rec["reviewer"] == ""
+        assert rec["class"] == "牧师"
+        assert rec["games"] == 3
+
+    def test_reviewer_optional_alias_and_bare_digit(self):
+        rec, err = rb._parse_upload_args("浅陌 法 3")
+        assert err is None
+        assert rec["reviewer"] == ""
+        assert rec["class"] == "法师"
+        assert rec["games"] == 3
+
+    def test_reviewer_optional_glued_class(self):
+        rec, err = rb._parse_upload_args("浅陌 死骑3局")
+        assert err is None
+        assert rec["reviewer"] == ""
+        assert rec["class"] == "死亡骑士"
+        assert rec["games"] == 3
+
+    def test_reviewer_named_like_class_still_parsed(self):
+        # 歧义容忍：第二词是职业但后面不是局数时，仍按「复盘人 职业」解析
+        rec, err = rb._parse_upload_args("浅陌 法 牧师")
+        assert err is None
+        assert rec["reviewer"] == "法"
+        assert rec["class"] == "牧师"
+
     def test_too_few(self):
         _, err = rb._parse_upload_args("浅陌 浮生若梦")
+        assert err is not None and "合法职业" in err
+
+    def test_empty(self):
+        _, err = rb._parse_upload_args("")
         assert err is not None and "必填" in err
 
     def test_too_many(self):
@@ -127,6 +170,40 @@ class TestParseUpload:
     def test_zero_games(self):
         _, err = rb._parse_upload_args("浅陌 浮生若梦 牧师 0")
         assert err is not None and "≥ 1" in err
+
+    def test_double_games_rejected(self):
+        _, err = rb._parse_upload_args("浅陌 死骑3局 3")
+        assert err is not None and "重复" in err
+
+
+class TestParseComplete:
+    def test_empty(self):
+        _, _, err = rb._parse_complete_args("")
+        assert err is not None
+
+    def test_indices_only(self):
+        indices, reviewer, err = rb._parse_complete_args("1 3")
+        assert err is None and indices == [1, 3] and reviewer is None
+
+    def test_index_with_reviewer(self):
+        indices, reviewer, err = rb._parse_complete_args("1 阿强")
+        assert err is None and indices == [1] and reviewer == "阿强"
+
+    def test_batch_with_reviewer(self):
+        indices, reviewer, err = rb._parse_complete_args("1 2 阿强")
+        assert err is None and indices == [1, 2] and reviewer == "阿强"
+
+    def test_reviewer_without_index(self):
+        _, _, err = rb._parse_complete_args("阿强")
+        assert err is not None
+
+    def test_zero(self):
+        _, _, err = rb._parse_complete_args("0")
+        assert err is not None
+
+    def test_reviewer_with_spaces_rejected(self):
+        _, _, err = rb._parse_complete_args("1 阿 强")
+        assert err is not None and "一个词" in err
 
 
 class TestParseIndices:
@@ -181,18 +258,43 @@ class TestHandlers:
         assert "没有" in self._reply()
 
     @pytest.mark.asyncio
-    async def test_complete_removes_and_renumbers(self, tmpdata):
+    async def test_complete_marks_done_and_renumbers(self, tmpdata):
         rb._save_records([_rec(student="A"), _rec(student="B"), _rec(student="C")])
         await rb._handle_complete(self.matcher, "1")
-        assert "已完成复盘并移除" in self._reply()
+        assert "✅ 已完成复盘 1 条" in self._reply()
         assert "当前待复盘 2 条" in self._reply()
 
         records = rb._load_records()
-        assert [r["student"] for r in records] == ["B", "C"]
+        assert [r["student"] for r in records] == ["A", "B", "C"]
+        assert records[0]["status"] == "done"
+        assert records[0].get("completed_at")
+        assert records[1]["status"] == "pending"
 
         await rb._handle_list(self.matcher)
         reply = self._reply()
         assert "B" in reply and "C" in reply and "A" not in reply
+
+        await rb._handle_list(self.matcher, show_history=True)
+        reply = self._reply()
+        assert "已完成复盘" in reply and "A" in reply
+        assert "完成时间" in reply
+
+    @pytest.mark.asyncio
+    async def test_complete_fills_reviewer(self, tmpdata):
+        rb._save_records([_rec(student="A", reviewer="")])
+        await rb._handle_complete(self.matcher, "1 阿强")
+        assert "阿强" in self._reply()
+        record = rb._load_records()[0]
+        assert record["status"] == "done"
+        assert record["reviewer"] == "阿强"
+
+    @pytest.mark.asyncio
+    async def test_complete_without_reviewer_keeps_blank(self, tmpdata):
+        rb._save_records([_rec(student="A", reviewer="")])
+        await rb._handle_complete(self.matcher, "1")
+        assert rb._load_records()[0]["reviewer"] == ""
+        await rb._handle_list(self.matcher, show_history=True)
+        assert "待定" in self._reply()
 
     @pytest.mark.asyncio
     async def test_delete_removes(self, tmpdata):
@@ -202,17 +304,27 @@ class TestHandlers:
         assert [r["student"] for r in rb._load_records()] == ["A"]
 
     @pytest.mark.asyncio
+    async def test_delete_does_not_touch_history(self, tmpdata):
+        rb._save_records([
+            _rec(student="A", status="done", completed_at="2026-12-10 21:00:00"),
+            _rec(student="B"),
+        ])
+        await rb._handle_delete(self.matcher, "1")
+        assert [r["student"] for r in rb._load_records()] == ["A"]
+
+    @pytest.mark.asyncio
     async def test_batch_complete(self, tmpdata):
         rb._save_records([_rec(student="A"), _rec(student="B"), _rec(student="C")])
         await rb._handle_complete(self.matcher, "1 3")
-        assert [r["student"] for r in rb._load_records()] == ["B"]
+        records = rb._load_records()
+        assert [r["status"] for r in records] == ["done", "pending", "done"]
 
     @pytest.mark.asyncio
     async def test_invalid_index_aborts_all(self, tmpdata):
         rb._save_records([_rec(student="A"), _rec(student="B")])
         await rb._handle_complete(self.matcher, "1 9")
         assert "不存在" in self._reply()
-        assert [r["student"] for r in rb._load_records()] == ["A", "B"]
+        assert [r["status"] for r in rb._load_records()] == ["pending", "pending"]
 
     @pytest.mark.asyncio
     async def test_remove_on_empty(self, tmpdata):
@@ -220,11 +332,28 @@ class TestHandlers:
         assert "没有" in self._reply()
 
     @pytest.mark.asyncio
-    async def test_duplicate_index_removed_once(self, tmpdata):
+    async def test_duplicate_index_completed_once(self, tmpdata):
         rb._save_records([_rec(student="A"), _rec(student="B")])
         await rb._handle_complete(self.matcher, "1 1")
-        assert [r["student"] for r in rb._load_records()] == ["B"]
         assert "1 条" in self._reply()
+        records = rb._load_records()
+        assert [r["status"] for r in records] == ["done", "pending"]
+
+    @pytest.mark.asyncio
+    async def test_upload_count_ignores_history(self, tmpdata):
+        rb._save_records([_rec(student="A", status="done",
+                               completed_at="2026-12-10 21:00:00")])
+        await rb._handle_upload(self.matcher, "浅陌 牧师")
+        assert "当前待复盘 1 条" in self._reply()
+
+    @pytest.mark.asyncio
+    async def test_list_empty_with_history_hint(self, tmpdata):
+        rb._save_records([_rec(student="A", status="done",
+                               completed_at="2026-12-10 21:00:00")])
+        await rb._handle_list(self.matcher)
+        reply = self._reply()
+        assert "没有待复盘" in reply and "历史" in reply
+        assert "A" not in reply
 
 
 class TestRender:

@@ -2,6 +2,7 @@ import json
 import time
 import tempfile
 import asyncio
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1397,12 +1398,319 @@ class TestQueryCareerStats:
 # Tutorial text — keep the help in sync with the commands
 # ============================================================
 
+class TestCutoffSnapshots:
+    @pytest.fixture(autouse=True)
+    def setup(self, monkeypatch):
+        self.tmpdir = Path(tempfile.mkdtemp())
+        monkeypatch.setattr(q, "DATA_DIR", self.tmpdir)
+        q._cutoff_history_cache = None
+        yield
+        import shutil
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        q._cutoff_history_cache = None
+
+    def _scores(self):
+        return {"10": 9000, "25": 8500, "50": 8000, "100": 7500, "500": 6000}
+
+    def test_extract_cutoff_scores(self):
+        players = [{"score": 10000 - i} for i in range(600)]
+        scores = q._extract_cutoff_scores(players)
+        assert scores == {
+            "10": 9991, "25": 9976, "50": 9951, "100": 9901, "500": 9501,
+        }
+
+    def test_extract_short_list_skips_missing_ranks(self):
+        players = [{"score": 100 - i} for i in range(30)]
+        scores = q._extract_cutoff_scores(players)
+        assert set(scores) == {"10", "25"}
+        assert scores["25"] == 76
+
+    def test_record_and_persist(self):
+        assert q._record_cutoff_snapshot("undergroundarena", "10", self._scores(), now=1_700_000_000)
+        data = q._load_cutoff_history()
+        entries = data["undergroundarena"]["10"]
+        assert len(entries) == 1
+        assert entries[0]["scores"]["10"] == 9000
+
+        q._cutoff_history_cache = None
+        assert q._load_cutoff_history()["undergroundarena"]["10"][0]["scores"]["500"] == 6000
+
+    def test_skips_snapshot_within_interval(self):
+        now = 1_700_000_000
+        assert q._record_cutoff_snapshot("undergroundarena", "10", self._scores(), now=now)
+        assert not q._record_cutoff_snapshot("undergroundarena", "10", self._scores(), now=now + 60)
+        assert q._record_cutoff_snapshot(
+            "undergroundarena", "10", self._scores(), now=now + q.CUTOFF_SNAPSHOT_INTERVAL
+        )
+        assert len(q._load_cutoff_history()["undergroundarena"]["10"]) == 2
+
+    def test_skips_finalized_season(self):
+        assert not q._record_cutoff_snapshot("undergroundarena", "9", self._scores(), now=1_700_000_000)
+        assert q._load_cutoff_history() == {}
+
+    def test_caps_history(self, monkeypatch):
+        monkeypatch.setattr(q, "MAX_CUTOFF_SNAPSHOTS", 3)
+        for i in range(5):
+            assert q._record_cutoff_snapshot(
+                "undergroundarena", "10", {"10": 9000 + i},
+                now=1_700_000_000 + i * q.CUTOFF_SNAPSHOT_INTERVAL,
+            )
+        entries = q._load_cutoff_history()["undergroundarena"]["10"]
+        assert len(entries) == 3
+        assert [e["scores"]["10"] for e in entries] == [9002, 9003, 9004]
+
+    def test_corrupt_file_returns_empty(self):
+        (self.tmpdir / q.CUTOFF_HISTORY_FILENAME).write_text("{bad", encoding="utf-8")
+        q._cutoff_history_cache = None
+        assert q._load_cutoff_history() == {}
+
+
+class TestHandleCutoff:
+    @pytest.fixture(autouse=True)
+    def setup(self, monkeypatch):
+        self.tmpdir = Path(tempfile.mkdtemp())
+        monkeypatch.setattr(q, "DATA_DIR", self.tmpdir)
+        q._cutoff_history_cache = None
+        self.matcher = AsyncMock()
+        self.monkeypatch = monkeypatch
+        yield
+        import shutil
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        q._cutoff_history_cache = None
+
+    def _players(self):
+        return [{"battle_tag": f"P{i}#1", "score": 10000 - i} for i in range(600)]
+
+    async def _call(self, user_input):
+        async def fake_fetch(*args, **kwargs):
+            return self._players()
+
+        self.monkeypatch.setattr(q, "_fetch_all_pages", fake_fetch)
+        self.monkeypatch.setattr(q.cutoff_cmd, "finish", self.matcher.finish)
+        args = MagicMock()
+        args.extract_plain_text.return_value = user_input
+        await q.handle_cutoff(MagicMock(), args)
+
+    @pytest.mark.asyncio
+    async def test_records_snapshot_and_replies(self):
+        await self._call("10")
+        entries = q._load_cutoff_history()["undergroundarena"]["10"]
+        assert len(entries) == 1
+        assert entries[0]["scores"]["10"] == 9991
+        reply = self.matcher.finish.call_args[0][0]
+        assert "分数线" in reply
+        assert "第10名" in reply
+
+    @pytest.mark.asyncio
+    async def test_accepts_new_seasons(self):
+        await self._call("8")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "第8赛季" in reply
+
+    @pytest.mark.asyncio
+    async def test_snapshot_failure_does_not_break_reply(self):
+        def boom(*args, **kwargs):
+            raise RuntimeError("disk full")
+
+        self.monkeypatch.setattr(q, "_record_cutoff_snapshot", boom)
+        await self._call("10")
+        assert "第10名" in self.matcher.finish.call_args[0][0]
+
+
+class TestCutoffTrend:
+    @pytest.fixture(autouse=True)
+    def setup(self, monkeypatch):
+        self.tmpdir = Path(tempfile.mkdtemp())
+        monkeypatch.setattr(q, "DATA_DIR", self.tmpdir)
+        q._cutoff_history_cache = None
+        self.matcher = AsyncMock()
+        self.monkeypatch = monkeypatch
+        yield
+        import shutil
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        q._cutoff_history_cache = None
+
+    def _seed(self, season="10", entries=None):
+        q._cutoff_history_cache = {
+            "undergroundarena": {
+                season: entries if entries is not None else [
+                    {"ts": "2026-12-01 12:00:00", "scores": {"10": 9000, "25": 8500, "50": 8000}},
+                    {"ts": "2026-12-02 12:00:00", "scores": {"10": 9050, "25": 8500, "50": 7950}},
+                    {"ts": "2026-12-03 12:00:00", "scores": {"10": 9100, "25": 8400, "50": 7900}},
+                ],
+            }
+        }
+
+    @pytest.mark.asyncio
+    async def test_no_snapshots(self):
+        await q._handle_cutoff_trend(self.matcher, "10")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "还没有" in reply
+        assert "分数线" in reply
+
+    @pytest.mark.asyncio
+    async def test_single_snapshot(self):
+        self._seed(entries=[{"ts": "2026-12-01 12:00:00", "scores": {"10": 9000}}])
+        await q._handle_cutoff_trend(self.matcher, "10")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "快照: 1 个" in reply
+        assert "至少需要 2 个" in reply
+        self.matcher.send.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_text_and_chart(self):
+        self._seed()
+        self.monkeypatch.setattr(q, "CHART_FONT_PATH", "fake-font")
+        self.monkeypatch.setattr(
+            q, "_generate_cutoff_trend_chart",
+            lambda view, season, tier, windowed=False: Path("/tmp/fake-cutoff.png"),
+        )
+
+        await q._handle_cutoff_trend(self.matcher, "10")
+
+        text = self.matcher.send.call_args[0][0]
+        assert "分数线趋势" in text
+        assert "快照: 3 个" in text
+        assert "图表: 6小时档" in text
+        assert "前10: 9100（较上次 +50，较首次 +100）" in text
+        assert "前25: 8400（较上次 -100，较首次 -100）" in text
+        image = self.matcher.finish.call_args[0][0]
+        assert image.type == "image"
+
+    @pytest.mark.asyncio
+    async def test_no_font_falls_back_to_text(self):
+        self._seed()
+        self.monkeypatch.setattr(q, "CHART_FONT_PATH", None)
+        await q._handle_cutoff_trend(self.matcher, "10")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "分数线趋势" in reply
+        assert "未找到中文字体" in reply
+        self.matcher.send.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_chart_failure_falls_back_to_text(self):
+        self._seed()
+        self.monkeypatch.setattr(q, "CHART_FONT_PATH", "fake-font")
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("render failed")
+
+        self.monkeypatch.setattr(q, "_generate_cutoff_trend_chart", boom)
+        await q._handle_cutoff_trend(self.matcher, "10")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "趋势图生成失败" in reply
+
+    @pytest.mark.asyncio
+    async def test_season_parameter(self):
+        self._seed(season="8", entries=[
+            {"ts": "2026-01-01 12:00:00", "scores": {"10": 7000}},
+            {"ts": "2026-01-02 12:00:00", "scores": {"10": 7100}},
+        ])
+        self.monkeypatch.setattr(q, "CHART_FONT_PATH", None)
+        await q._handle_cutoff_trend(self.matcher, "8")
+        reply = self.matcher.finish.call_args[0][0]
+        assert "第8赛季" in reply
+        assert "前10: 7100" in reply
+
+
+class TestCutoffTrendView:
+    def _history(self, count, step_hours, start="2026-12-01 00:00:00"):
+        base = datetime.strptime(start, "%Y-%m-%d %H:%M:%S")
+        return [
+            {
+                "ts": (base + timedelta(hours=step_hours * i)).strftime("%Y-%m-%d %H:%M:%S"),
+                "scores": {"10": 9000 + i},
+            }
+            for i in range(count)
+        ]
+
+    def test_resample_keeps_latest_snapshot_per_hour(self):
+        history = [
+            {"ts": "2026-12-01 10:05:00", "scores": {"10": 1}},
+            {"ts": "2026-12-01 10:55:00", "scores": {"10": 2}},
+            {"ts": "2026-12-01 11:10:00", "scores": {"10": 3}},
+        ]
+        resampled = q._resample_history(history, 3600)
+        assert [s["scores"]["10"] for s in resampled] == [2, 3]
+        assert len(resampled) == 2
+
+    def test_resample_keeps_latest_snapshot_per_six_hours(self):
+        history = [
+            {"ts": "2026-12-01 02:10:00", "scores": {"10": 1}},
+            {"ts": "2026-12-01 07:50:00", "scores": {"10": 2}},
+            {"ts": "2026-12-01 08:10:00", "scores": {"10": 3}},
+        ]
+        resampled = q._resample_history(history, 6 * 3600)
+        assert [s["scores"]["10"] for s in resampled] == [2, 3]
+
+    def test_one_hour_tier_when_points_fit(self):
+        history = self._history(12, 1)
+        view, tier, windowed = q._select_trend_view(history)
+        assert tier == "1小时"
+        assert not windowed
+        assert len(view) == 12
+
+    def test_one_hour_window_when_still_within_a_day(self):
+        history = self._history(23, 1)
+        view, tier, windowed = q._select_trend_view(history)
+        assert tier == "1小时"
+        assert windowed
+        assert len(view) == q.TREND_MAX_LABELED_POINTS
+        assert view[-1]["scores"] == history[-1]["scores"]
+
+    def test_six_hour_source_keeps_six_hour_tier(self):
+        history = self._history(12, 6)
+        view, tier, windowed = q._select_trend_view(history)
+        assert tier == "6小时"
+        assert not windowed
+        assert len(view) == 12
+
+    def test_six_hour_tier_when_hourly_is_too_dense(self):
+        history = self._history(48, 1)
+        view, tier, windowed = q._select_trend_view(history)
+        assert tier == "6小时"
+        assert not windowed
+        assert len(view) <= q.TREND_MAX_LABELED_POINTS
+        assert len(view) < 48
+
+    def test_recent_window_when_six_hour_is_still_too_dense(self):
+        history = self._history(30 * 24, 1)
+        view, tier, windowed = q._select_trend_view(history)
+        assert tier == "6小时"
+        assert windowed
+        assert len(view) == q.TREND_MAX_LABELED_POINTS
+        # 窗口是最新的一段
+        assert view[-1]["scores"] == history[-1]["scores"]
+
+    def test_axis_format_only_time_or_date_plus_time(self):
+        hourly = self._history(12, 1)
+        view, _, _ = q._select_trend_view(hourly)
+        assert q._trend_axis_format(view) == "%H:%M"
+
+        dense = self._history(30 * 24, 1)
+        view, _, _ = q._select_trend_view(dense)
+        assert q._trend_axis_format(view) == "%m-%d\n%H:%M"
+
+    def test_view_description(self):
+        history = self._history(12, 1)
+        view, tier, windowed = q._select_trend_view(history)
+        line = q._format_trend_view(view, tier, windowed)
+        assert "图表: 1小时档 · 12 个点" in line
+
+        dense = self._history(30 * 24, 1)
+        view, tier, windowed = q._select_trend_view(dense)
+        line = q._format_trend_view(view, tier, windowed)
+        assert "6小时档" in line
+        assert "仅显示最近一段" in line
+
+
 class TestTutorialText:
     def test_mentions_archive_and_average_features(self):
         text = q.TUTORIAL_TEXT
         for token in (
             "归档战绩", "保存战绩", "历史战绩", "往期战绩", "赛季战绩",
             "删除归档", "删除历史", "纯均胜", "旧版均胜", "历史归档",
+            "分数线趋势",
         ):
             assert token in text
 

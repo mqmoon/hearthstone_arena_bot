@@ -17,6 +17,7 @@ from nonebot.params import CommandArg
 from nonebot.log import logger
 from nonebot.exception import FinishedException
 
+from arena_bot_cn.chart_fonts import CHART_FONT_PATH
 from arena_bot_cn.plugins.bind_account import _get_bindings_for_qq, _find_binding_by_game_id
 
 DATA_DIR = Path(__file__).parent.parent.parent / "data" / "arena_bot_cn"
@@ -1008,33 +1009,6 @@ async def _handle_delete_archive(matcher, qq: str, user_input: str):
         lines.append(f"- {_archive_title(archive)}  {len(archive.get('rounds', []))}轮")
     lines.append(f"当前剩余 {len(history)} 个归档")
     await matcher.finish("\n".join(lines))
-
-
-def _find_cjk_font() -> str | None:
-    """Find a CJK-capable font available on this system."""
-    # 1. Hardcoded common paths
-    candidates = [
-        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-        "C:\\Windows\\Fonts\\msyh.ttc",
-        "C:\\Windows\\Fonts\\simhei.ttf",
-        "C:\\Windows\\Fonts\\simsun.ttc",
-    ]
-    for path in candidates:
-        if Path(path).exists():
-            return path
-
-    # 2. Search matplotlib's own font list for CJK fonts
-    cjk_keywords = ["CJK", "WenQuanYi", "Noto Sans", "SimHei", "SimSun", "Microsoft YaHei"]
-    for f in font_manager.fontManager.ttflist:
-        for kw in cjk_keywords:
-            if kw.lower() in f.name.lower():
-                return f.fname
-
-    return None
-
-CHART_FONT_PATH = _find_cjk_font()
 
 
 def _generate_distribution_chart(rounds: list[dict], game_name: str, score: float, avg_wins: float) -> Path:

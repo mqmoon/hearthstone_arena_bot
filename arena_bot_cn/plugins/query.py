@@ -1,15 +1,26 @@
-import httpx
-import json
-import time
 import asyncio
+import json
+import statistics
+import tempfile
 import threading
+import time
+from datetime import datetime
 from pathlib import Path
+
+import httpx
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.dates as mdates
+import matplotlib.pyplot as plt
+from matplotlib import font_manager
+
 from nonebot import on_command
-from nonebot.adapters.onebot.v11 import Message, MessageEvent
+from nonebot.adapters.onebot.v11 import Message, MessageEvent, MessageSegment
 from nonebot.params import CommandArg
 from nonebot.log import logger
 from nonebot.exception import FinishedException
 
+from arena_bot_cn.chart_fonts import CHART_FONT_PATH
 from arena_bot_cn.plugins.bind_account import _fuzzy_find_bindings, _find_binding_by_game_id, _get_bindings_for_qq
 
 DATA_DIR = Path(__file__).parent.parent.parent / "data" / "arena_bot_cn"
@@ -20,8 +31,21 @@ MAX_CONCURRENT = 20  # max parallel API requests
 MAX_PLAYER_PAGES = 20  # pages to search when looking up a player
 PAGE_SIZE = 25  # players per page in the Blizzard API
 
+CUTOFF_HISTORY_FILENAME = "cutoff_history.json"
+CUTOFF_TIME_FMT = "%Y-%m-%d %H:%M:%S"
+CUTOFF_SNAPSHOT_INTERVAL = 3600  # seconds between two recorded snapshots
+MAX_CUTOFF_SNAPSHOTS = 2000  # per mode/season, ~83 days at hourly resolution
+
+# Trend chart sampling: only two tiers, 1 hour and 6 hours. Every plotted
+# point is labelled with its score, so the view is capped at a point count
+# that keeps those labels from overlapping.
+TREND_MAX_LABELED_POINTS = 18
+
 _mem_cache: dict[tuple, tuple[float, list]] = {}  # (mode, season_id, page) -> (timestamp, players)
 _mem_cache_lock = threading.Lock()
+
+_cutoff_history_cache: dict | None = None
+_cutoff_history_lock = threading.Lock()
 
 # Bounds concurrent Blizzard API requests across every season that is being
 # backfilled at once (e.g. a career query warming up all 18 seasons). One
@@ -93,6 +117,7 @@ old_arena_cmd = on_command("查旧竞技场", aliases={"查询旧竞技场", "le
 career_cmd = on_command("生涯", aliases={"career"}, priority=10, block=True)
 tutorial_cmd = on_command("tutorial", aliases={"教程", "帮助", "help", "指引"}, priority=10, block=True)
 cutoff_cmd = on_command("分数线", aliases={"cutoff", "cutoffs"}, priority=10, block=True)
+cutoff_trend_cmd = on_command("分数线趋势", aliases={"分数线走势", "cutofftrend"}, priority=10, block=True)
 
 TUTORIAL_TEXT = """【竞技场查询 Bot 使用指引】
 
@@ -111,6 +136,7 @@ TUTORIAL_TEXT = """【竞技场查询 Bot 使用指引】
 分数线（分数线 / cutoff / cutoffs）
   分数线                    → 最新赛季前10/25/50/100/500分数线
   分数线 5                  → 第5赛季分数线
+  分数线趋势 [赛季]          → 已记录快照的分数线走势（先查过「分数线」才有数据）
 
 玩家生涯（生涯 / career）
   生涯 玩家名               → 所有赛季排名记录 + 前100名次达成统计
@@ -858,6 +884,376 @@ CUTOFF_RANKS = [10, 25, 50, 100, 500]
 CUTOFF_PAGES = (max(CUTOFF_RANKS) + 24) // 25  # 20 pages for rank 500
 
 
+def _load_cutoff_history() -> dict:
+    global _cutoff_history_cache
+    with _cutoff_history_lock:
+        if _cutoff_history_cache is not None:
+            return _cutoff_history_cache
+
+    path = DATA_DIR / CUTOFF_HISTORY_FILENAME
+    if not path.exists():
+        data = {}
+    else:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+
+    with _cutoff_history_lock:
+        if _cutoff_history_cache is None:
+            _cutoff_history_cache = data
+        return _cutoff_history_cache
+
+
+def _save_cutoff_history(data: dict) -> None:
+    global _cutoff_history_cache
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with open(DATA_DIR / CUTOFF_HISTORY_FILENAME, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    with _cutoff_history_lock:
+        _cutoff_history_cache = data
+
+
+def _extract_cutoff_scores(players: list[dict]) -> dict[str, float]:
+    scores: dict[str, float] = {}
+    for rank in CUTOFF_RANKS:
+        if rank <= len(players):
+            scores[str(rank)] = players[rank - 1].get("score", 0)
+    return scores
+
+
+def _record_cutoff_snapshot(
+    mode: str,
+    season_id: str,
+    scores: dict[str, float],
+    now: float | None = None,
+) -> bool:
+    """Record one snapshot for a live season, at most once per interval."""
+    if not scores:
+        return False
+    if _resolve_cache_ttl(mode, season_id) is None:
+        # Only the live season changes; finalized seasons need no history.
+        return False
+
+    now = time.time() if now is None else now
+    data = _load_cutoff_history()
+    entries = data.setdefault(mode, {}).setdefault(season_id, [])
+    if entries:
+        try:
+            last_ts = datetime.strptime(
+                str(entries[-1].get("ts", "")), CUTOFF_TIME_FMT
+            ).timestamp()
+        except (TypeError, ValueError):
+            last_ts = 0.0
+        if now - last_ts < CUTOFF_SNAPSHOT_INTERVAL:
+            return False
+
+    entries.append({
+        "ts": datetime.fromtimestamp(now).strftime(CUTOFF_TIME_FMT),
+        "scores": {str(k): v for k, v in scores.items()},
+    })
+    if len(entries) > MAX_CUTOFF_SNAPSHOTS:
+        del entries[:-MAX_CUTOFF_SNAPSHOTS]
+    _save_cutoff_history(data)
+    return True
+
+
+def _fmt_score(value) -> str:
+    try:
+        return f"{float(value):g}"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _signed_delta(delta: float) -> str:
+    return f"+{delta:g}" if delta > 0 else f"{delta:g}"
+
+
+def _fmt_snapshot_ts(ts: str) -> str:
+    try:
+        return datetime.strptime(str(ts), CUTOFF_TIME_FMT).strftime("%m-%d %H:%M")
+    except (TypeError, ValueError):
+        return str(ts)
+
+
+def _snapshot_times(history: list[dict]) -> list[datetime]:
+    times = []
+    for snapshot in history:
+        try:
+            times.append(datetime.strptime(str(snapshot.get("ts", "")), CUTOFF_TIME_FMT))
+        except (TypeError, ValueError):
+            continue
+    times.sort()
+    return times
+
+
+def _snapshot_span(history: list[dict]) -> float:
+    times = _snapshot_times(history)
+    if len(times) < 2:
+        return 0.0
+    return (times[-1] - times[0]).total_seconds()
+
+
+def _snapshot_median_gap(history: list[dict]) -> float | None:
+    times = _snapshot_times(history)
+    if len(times) < 2:
+        return None
+    gaps = [(b - a).total_seconds() for a, b in zip(times, times[1:])]
+    return statistics.median(gaps)
+
+
+def _resample_history(history: list[dict], step_seconds: int) -> list[dict]:
+    """Keep the latest snapshot per fixed time bucket.
+
+    The returned timestamp is the bucket midpoint so that all plotted points
+    are evenly spaced, even when the last bucket is only partially covered.
+    """
+    buckets: dict[int, dict] = {}
+    for snapshot in history:
+        try:
+            ts = datetime.strptime(str(snapshot.get("ts", "")), CUTOFF_TIME_FMT)
+        except (TypeError, ValueError):
+            continue
+        buckets[int(ts.timestamp()) // step_seconds] = snapshot
+    return [
+        {
+            **buckets[key],
+            "ts": datetime.fromtimestamp((key + 0.5) * step_seconds).strftime(CUTOFF_TIME_FMT),
+        }
+        for key in sorted(buckets)
+    ]
+
+
+def _select_trend_view(history: list[dict]) -> tuple[list[dict], str, bool]:
+    """Pick the 1-hour or 6-hour tier and, if needed, the most recent window.
+
+    Every plotted point gets its score printed, so the view is capped at
+    TREND_MAX_LABELED_POINTS to keep neighbouring labels from overlapping.
+    """
+    raw_gap = _snapshot_median_gap(history)
+    if raw_gap is not None and raw_gap >= 6 * 3600:
+        # The data itself is already at 6-hour (or sparser) resolution;
+        # do not pretend that resampling to 1-hour adds detail.
+        six_hourly = _resample_history(history, 6 * 3600)
+        if len(six_hourly) <= TREND_MAX_LABELED_POINTS:
+            return six_hourly, "6小时", False
+        return six_hourly[-TREND_MAX_LABELED_POINTS:], "6小时", True
+
+    hourly = _resample_history(history, 3600)
+    if len(hourly) <= TREND_MAX_LABELED_POINTS:
+        return hourly, "1小时", False
+    if _snapshot_span(hourly) <= 86400:
+        # Still within a day: keep 1-hour detail and show the latest window.
+        return hourly[-TREND_MAX_LABELED_POINTS:], "1小时", True
+
+    six_hourly = _resample_history(history, 6 * 3600)
+    if len(six_hourly) <= TREND_MAX_LABELED_POINTS:
+        return six_hourly, "6小时", False
+
+    return six_hourly[-TREND_MAX_LABELED_POINTS:], "6小时", True
+
+
+def _trend_axis_format(view: list[dict]) -> str:
+    span = _snapshot_span(view)
+    return "%H:%M" if span <= 2 * 86400 else "%m-%d\n%H:%M"
+
+
+def _format_trend_view(view: list[dict], tier: str, windowed: bool) -> str | None:
+    if len(view) < 2:
+        return None
+    span_hours = _snapshot_span(view) / 3600
+    span_text = f"{span_hours:.0f} 小时" if span_hours < 48 else f"{span_hours / 24:.1f} 天"
+    window_note = "，仅显示最近一段" if windowed else ""
+    return f"图表: {tier}档 · {len(view)} 个点（约 {span_text}{window_note}）"
+
+
+def _parse_cutoff_season(user_input: str) -> tuple[str, str]:
+    parts = user_input.split()
+    if parts and parts[0].isdigit():
+        num = int(parts[0])
+        if 1 <= num <= int(_latest_new):
+            return str(num), str(num)
+    return _latest_new, "最新赛季"
+
+
+def _format_cutoff_trend(
+    history: list[dict],
+    season_name: str,
+    view_info: tuple[list[dict], str, bool] | None = None,
+) -> str:
+    lines = [f"国服地下竞技场{_season_display(season_name)}分数线趋势"]
+    lines.append(
+        f"快照: {len(history)} 个"
+        f"（{_fmt_snapshot_ts(history[0].get('ts', ''))} ~ "
+        f"{_fmt_snapshot_ts(history[-1].get('ts', ''))}）"
+    )
+
+    if view_info is None:
+        view_info = _select_trend_view(history)
+    view, tier, windowed = view_info
+    view_line = _format_trend_view(view, tier, windowed)
+    if view_line:
+        lines.append(view_line)
+
+    for rank in CUTOFF_RANKS:
+        values = []
+        for snapshot in history:
+            raw = (snapshot.get("scores") or {}).get(str(rank))
+            if raw is not None:
+                try:
+                    values.append(float(raw))
+                except (TypeError, ValueError):
+                    pass
+        if not values:
+            continue
+
+        latest = values[-1]
+        earliest = values[0]
+        previous = values[-2] if len(values) >= 2 else latest
+        lines.append(
+            f"前{rank}: {_fmt_score(latest)}"
+            f"（较上次 {_signed_delta(latest - previous)}，"
+            f"较首次 {_signed_delta(latest - earliest)}）"
+        )
+
+    if len(history) < 2:
+        lines.append(
+            "至少需要 2 个快照才能看出趋势；"
+            "每次查询「分数线」会自动记录（1 小时内不重复）。"
+        )
+    return "\n".join(lines)
+
+
+def _generate_cutoff_trend_chart(
+    view: list[dict], season_name: str, tier: str, windowed: bool = False
+) -> Path:
+    """Line chart with every point's score printed (no prediction)."""
+    xs = [datetime.strptime(str(s.get("ts", "")), CUTOFF_TIME_FMT) for s in view]
+    colors = ["#C44E52", "#DD8452", "#55A868", "#4C72B0", "#8172B3"]
+    font_prop = font_manager.FontProperties(fname=CHART_FONT_PATH, size=10)
+    label_font = font_manager.FontProperties(fname=CHART_FONT_PATH, size=7)
+    title_font = font_manager.FontProperties(fname=CHART_FONT_PATH, size=13)
+    axis_fmt = _trend_axis_format(view)
+
+    fig, ax = plt.subplots(figsize=(13, 6.5))
+    for rank, color in zip(CUTOFF_RANKS, colors):
+        points = []
+        for x, snapshot in zip(xs, view):
+            raw = (snapshot.get("scores") or {}).get(str(rank))
+            if raw is None:
+                continue
+            try:
+                points.append((x, float(raw)))
+            except (TypeError, ValueError):
+                continue
+        if not points:
+            continue
+
+        ax.plot(
+            [p[0] for p in points],
+            [p[1] for p in points],
+            color=color,
+            linewidth=2,
+            marker="o",
+            markersize=3,
+            label=f"前{rank}",
+        )
+        # Every plotted point carries its value; the view size is capped so
+        # these labels do not overlap.
+        for x, y in points:
+            ax.annotate(
+                f"{y:g}",
+                (x, y),
+                textcoords="offset points",
+                xytext=(0, 5),
+                ha="center",
+                va="bottom",
+                color=color,
+                fontproperties=label_font,
+                annotation_clip=False,
+                clip_on=False,
+            )
+
+    ax.set_xlabel("时间", fontproperties=font_prop)
+    ax.set_ylabel("分数", fontproperties=font_prop)
+    span_seconds = _snapshot_span(view)
+    if span_seconds <= 2 * 86400:
+        ax.xaxis.set_major_locator(
+            mdates.HourLocator(interval=max(1, round(span_seconds / 3600 / 6)))
+        )
+    else:
+        ax.xaxis.set_major_locator(
+            mdates.DayLocator(interval=max(1, round(span_seconds / 86400 / 6)))
+        )
+    ax.xaxis.set_major_formatter(mdates.DateFormatter(axis_fmt))
+    fig.autofmt_xdate(rotation=0)
+    ax.grid(axis="y", alpha=0.3)
+    ax.margins(x=0.04, y=0.10)
+    ax.legend(
+        prop=font_prop,
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.20),
+        ncol=len(CUTOFF_RANKS),
+        frameon=False,
+    )
+    window_note = f" · 最近{len(view)}点" if windowed else ""
+    ax.set_title(
+        f"国服地下竞技场{_season_display(season_name)}分数线趋势"
+        f"（{tier}档{window_note}）",
+        fontproperties=title_font,
+        pad=16,
+    )
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+    tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+    fig.savefig(tmp.name, dpi=150, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+    return Path(tmp.name)
+
+
+async def _handle_cutoff_trend(matcher, user_input: str):
+    season_id, season_name = _parse_cutoff_season(user_input)
+    history = _load_cutoff_history().get("undergroundarena", {}).get(season_id, [])
+
+    if not history:
+        await matcher.finish(
+            f"还没有{_season_display(season_name)}的分数线快照。\n"
+            f"每次查询「分数线」会自动记录一条（1 小时内不重复），"
+            f"积累 2 个以上后即可查看趋势。"
+        )
+        return
+
+    view, tier, windowed = _select_trend_view(history)
+    text = _format_cutoff_trend(history, season_name, (view, tier, windowed))
+    if len(history) < 2:
+        await matcher.finish(text)
+        return
+
+    if len(view) < 2:
+        await matcher.finish(text + "\n（快照间隔太近，暂无可绘制的趋势点。）")
+        return
+
+    if CHART_FONT_PATH is None:
+        await matcher.finish(text + "\n（系统未找到中文字体，未生成趋势图。）")
+        return
+
+    try:
+        chart_path = await asyncio.to_thread(
+            _generate_cutoff_trend_chart, view, season_name, tier, windowed
+        )
+    except Exception as e:
+        logger.error(f"分数线趋势绘图报错: {e}")
+        await matcher.finish(text + "\n（趋势图生成失败，已省略。）")
+        return
+
+    await matcher.send(text)
+    await matcher.finish(MessageSegment.image(file=chart_path))
+
+
 @cutoff_cmd.handle()
 async def handle_cutoff(event: MessageEvent, args: Message = CommandArg()):
     user_input = args.extract_plain_text().strip()
@@ -871,7 +1267,7 @@ async def handle_cutoff(event: MessageEvent, args: Message = CommandArg()):
         parts = user_input.split()
         if parts and parts[0].isdigit():
             num = int(parts[0])
-            if 1 <= num <= 6:
+            if 1 <= num <= int(_latest_new):
                 season_id = str(num)
                 season_name = str(num)
 
@@ -880,6 +1276,11 @@ async def handle_cutoff(event: MessageEvent, args: Message = CommandArg()):
 
         if not all_players:
             await cutoff_cmd.finish(f"未查询到{_season_display(season_name)}的榜单数据。")
+
+        try:
+            _record_cutoff_snapshot(mode, season_id, _extract_cutoff_scores(all_players))
+        except Exception as e:
+            logger.warning(f"分数线快照记录失败: {e}")
 
         lines = [f"国服{mode_display}{_season_display(season_name)}分数线"]
         for cutoff in CUTOFF_RANKS:
@@ -900,3 +1301,15 @@ async def handle_cutoff(event: MessageEvent, args: Message = CommandArg()):
     except Exception as e:
         logger.error(f"分数线查询报错: {e}")
         await cutoff_cmd.finish("❌ 查询发生未知错误，请联系管理员。")
+
+
+@cutoff_trend_cmd.handle()
+async def handle_cutoff_trend(event: MessageEvent, args: Message = CommandArg()):
+    user_input = args.extract_plain_text().strip()
+    try:
+        await _handle_cutoff_trend(cutoff_trend_cmd, user_input)
+    except FinishedException:
+        raise
+    except Exception as e:
+        logger.error(f"分数线趋势查询报错: {e}")
+        await cutoff_trend_cmd.finish("❌ 查询分数线趋势发生未知错误，请联系管理员。")

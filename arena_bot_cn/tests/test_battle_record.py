@@ -190,6 +190,31 @@ class TestPureAvg:
         assert "纯均胜: 5.0" in text
         assert "旧版均胜: 5.0" in text
 
+    def test_avg_series_tracks_both_averages_per_round(self):
+        rounds = [{"wins": 10, "score": 0} for _ in range(30)]
+        rounds.append({"wins": 0, "score": 0})
+        pure, legacy = br._avg_series(rounds)
+
+        assert len(pure) == len(legacy) == 31
+        assert pure[0] == 10.0
+        assert pure[-1] == 9.68
+        assert legacy[-1] == 9.67
+        assert pure[-1] != legacy[-1]
+        # 只在副本上重算，不改原数据
+        assert "avg_wins" not in rounds[-1]
+
+    def test_avg_series_single_round(self):
+        pure, legacy = br._avg_series([{"wins": 5, "score": 0}])
+        assert pure == [5.0]
+        assert legacy == [5.0]
+
+    def test_curve_axis_top_is_shared_between_both_axes(self):
+        # 分数 5318 / 1000 与均胜 5.67 取较大者，再向上取偶数并留余量
+        assert br._score_curve_axis_top(5318.6, 5.67) == 6
+        assert br._score_curve_axis_top(9000, 5.67) == 10
+        assert br._score_curve_axis_top(2000, 5.67) == 6
+        assert br._score_curve_axis_top(0, 0) == 2
+
 
 # ============================================================
 # Arg parsing tests

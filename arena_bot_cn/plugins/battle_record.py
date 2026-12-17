@@ -1,6 +1,7 @@
 import asyncio
 import io
 import json
+import math
 import tempfile
 import threading
 from datetime import datetime
@@ -160,6 +161,26 @@ def _pure_avg(rounds: list[dict]) -> float | None:
     if not rounds:
         return None
     return round(sum(r["wins"] for r in rounds) / len(rounds), 2)
+
+
+def _avg_series(rounds: list[dict]) -> tuple[list[float], list[float]]:
+    """Return per-round (pure average, legacy EMA average) series."""
+    pure: list[float] = []
+    total = 0
+    for i, r in enumerate(rounds, start=1):
+        total += r["wins"]
+        pure.append(round(total / i, 2))
+
+    legacy_rounds = [dict(r) for r in rounds]
+    _recalc_scores(legacy_rounds)
+    legacy = [r.get("avg_wins", 0) for r in legacy_rounds]
+    return pure, legacy
+
+
+def _score_curve_axis_top(score_max: float, avg_max: float) -> int:
+    """Common top for the two axes, keeping the 1000:1 score/average scale."""
+    needed = max(score_max / 1000, avg_max)
+    return max(2, math.ceil(needed * 1.05 / 2) * 2)
 
 
 def _avg_stats_text(rounds: list[dict]) -> str:
@@ -1105,19 +1126,38 @@ def _generate_win_distribution_chart(rounds: list[dict], game_name: str, score: 
 
 
 def _generate_score_curve_chart(rounds: list[dict], game_name: str, score: float, avg_wins: float) -> Path:
-    """Generate score-vs-round line chart. Returns PNG path."""
+    """Score, pure average and legacy average over rounds (dual y-axis)."""
     xs = list(range(1, len(rounds) + 1))
     ys = [float(r.get("score", 0)) for r in rounds]
+    pure_series, legacy_series = _avg_series(rounds)
+    score_max = max(ys) if ys else 0
+    avg_max = max(pure_series + legacy_series) if (pure_series or legacy_series) else 0
+    axis_top = _score_curve_axis_top(score_max, avg_max)
+    avg_step = 1 if axis_top <= 4 else 2
+    avg_ticks = list(range(0, axis_top + 1, avg_step))
 
     font_prop = font_manager.FontProperties(fname=CHART_FONT_PATH, size=10)
     title_font = font_manager.FontProperties(fname=CHART_FONT_PATH, size=13)
 
-    fig, ax = plt.subplots(figsize=(10, 6))
-    ax.plot(xs, ys, color="#4C72B0", linewidth=2, marker="o", markersize=4)
-
+    fig, ax = plt.subplots(figsize=(11, 6))
+    score_line, = ax.plot(
+        xs, ys, color="#4C72B0", linewidth=2, marker="o", markersize=4, label="分数"
+    )
     ax.set_xlabel("轮次", fontproperties=font_prop)
     ax.set_ylabel("分数", fontproperties=font_prop)
-    ax.set_ylim(bottom=0)
+    ax.set_ylim(0, axis_top * 1000)
+    ax.set_yticks([t * 1000 for t in avg_ticks])
+
+    avg_ax = ax.twinx()
+    pure_line, = avg_ax.plot(
+        xs, pure_series, color="#C44E52", linewidth=2, marker="o", markersize=3, label="纯均胜"
+    )
+    legacy_line, = avg_ax.plot(
+        xs, legacy_series, color="#DD8452", linewidth=2, marker="o", markersize=3, label="旧版均胜"
+    )
+    avg_ax.set_ylabel("均胜", fontproperties=font_prop)
+    avg_ax.set_ylim(0, axis_top)
+    avg_ax.set_yticks(avg_ticks)
 
     # Keep the x axis readable when there are many rounds.
     step = max(1, (len(xs) + 9) // 10)
@@ -1126,12 +1166,20 @@ def _generate_score_curve_chart(rounds: list[dict], game_name: str, score: float
     ax.set_xticklabels([str(t) for t in ticks], fontproperties=font_prop)
 
     ax.set_title(
-        f"{game_name}  分数曲线\n分数: {score}  纯均胜: {_pure_avg(rounds)}  旧版均胜: {avg_wins}",
+        f"{game_name}  分数与均胜曲线\n分数: {score}  纯均胜: {_pure_avg(rounds)}  旧版均胜: {avg_wins}",
         fontproperties=title_font,
         pad=18,
     )
     ax.spines["top"].set_visible(False)
+    avg_ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
+    ax.grid(axis="y", alpha=0.3)
+    ax.legend(
+        handles=[score_line, pure_line, legacy_line],
+        labels=["分数", "纯均胜", "旧版均胜"],
+        prop=font_prop,
+        loc="best",
+    )
 
     tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
     fig.savefig(tmp.name, dpi=150, bbox_inches="tight", facecolor="white")
